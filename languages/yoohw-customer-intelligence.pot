@@ -2,7 +2,7 @@
 # This file is distributed under the GPLv2 or later.
 msgid ""
 msgstr ""
-"Project-Id-Version: YoOhw Customer Intelligence for WooCommerce 1.0.0\n"
+"Project-Id-Version: YoOhw Customer Intelligence for WooCommerce 1.1.0\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/yoohw-customer-intelligence\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -25,6 +25,11 @@ msgstr ""
 
 #. Author of the plugin
 msgid "YoOhw Studio"
+msgstr ""
+
+#: admin/class-yoohw-cos-admin-menu.php:170
+#: admin/class-yoohw-cos-admin-menu.php:1136
+msgid "Follow-up tasks"
 msgstr ""
 
 #: admin/class-yoohw-cos-activity-list.php:22

@@ -7,7 +7,7 @@ Requires PHP: 7.4
 Requires Plugins: woocommerce
 WC requires at least: 8.2
 WC tested up to: 10.8
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -68,16 +68,6 @@ The Sync Center imports and normalizes customer data from WooCommerce orders. Or
 The free version keeps customer intelligence data inside your WordPress database unless an administrator exports it manually or another plugin/custom integration moves it.
 
 Customer Intelligence data is stored in custom tables for customers, events, notes, tasks, tags, segments, and relationships. WooCommerce orders and WordPress users remain managed by WooCommerce and WordPress.
-
-= External services =
-
-The plugin includes a YoOhw Studio admin page. That page contains optional links to YoOhw resources and may load YoOhw product information from `https://yoohw.com/wp-json/yoohw/v1/products` when an administrator opens the YoOhw Studio page.
-
-This request is used only to display YoOhw product/resource cards in that admin page. The plugin does not send WooCommerce customer records, order records, notes, tasks, tags, segments, or exported data to YoOhw services in the free version.
-
-YoOhw website: https://yoohw.com
-YoOhw privacy policy: https://yoohw.com/privacy-policy
-YoOhw terms: https://yoohw.com/terms-and-conditions
 
 == Requirements ==
 
@@ -140,7 +130,7 @@ Reset clears Customer Intelligence customers, events, notes, tasks, and customer
 
 = Are dynamic smart segments included? =
 
-No. Free version 1.0.0 includes static segments. Dynamic smart segments, automations, AI workflows, and cross-store intelligence are planned for future/premium scope.
+No. The free version includes static segments. Dynamic smart segments, automations, AI workflows, and cross-store intelligence are planned for future/premium scope.
 
 == Screenshots ==
 
@@ -149,12 +139,17 @@ No. Free version 1.0.0 includes static segments. Dynamic smart segments, automat
 3. Customer profile with commerce summary, identity, orders, notes, tasks, tags, segments, and activity.
 4. WooCommerce order edit screen with Customer Intelligence profile selection and customer task metabox.
 5. Tasks screen for follow-up management.
-6. Activity timeline list table.
-7. Settings, Sync Center, diagnostics, and maintenance tools.
+6. Tags management screen.
+7. Segments management screen.
 
 == Changelog ==
 
-= 1.0.0 (Jun 11, 2026) =
+= 1.1.0 (Jun 15, 2026) =
+
+* Updated the WordPress Dashboard follow-up tasks widget to appear at the top of the Dashboard.
+* Refreshed the Tasks admin page with a task-specific header, summary cards, clearer form/list panels, and responsive layout improvements while staying familiar to WordPress admin.
+
+= 1.0.0 =
 
 * Initial release.
 * Added Customer Intelligence overview dashboard.
@@ -169,6 +164,10 @@ No. Free version 1.0.0 includes static segments. Dynamic smart segments, automat
 
 == Upgrade Notice ==
 
-= 1.0.0 (Jun 11, 2026) =
+= 1.1.0 =
+
+Improves the Tasks admin page UI and elevates follow-up task reminders on the WordPress Dashboard.
+
+= 1.0.0 =
 
 Initial release of Customer Intelligence for WooCommerce.

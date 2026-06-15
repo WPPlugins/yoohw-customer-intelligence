@@ -3,11 +3,14 @@ defined( 'ABSPATH' ) || exit;
 
 final class YoOhw_COS_Admin_Menu {
 
+	private const DASHBOARD_TASKS_WIDGET_ID = 'yoohw_cos_dashboard_followup_tasks';
+
 	public static function init(): void {
 		add_action( 'admin_menu', array( __CLASS__, 'register_menu' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
-		add_action( 'wp_dashboard_setup', array( __CLASS__, 'register_dashboard_widgets' ) );
+		add_action( 'wp_dashboard_setup', array( __CLASS__, 'register_dashboard_widgets' ), 100 );
 		add_action( 'wp_ajax_yoohw_cos_json_search_assignable_users', array( __CLASS__, 'handle_assignable_user_search' ) );
+		add_filter( 'get_user_option_meta-box-order_dashboard', array( __CLASS__, 'prioritize_dashboard_tasks_widget_order' ) );
 	}
 
 	public static function enqueue_admin_assets( string $hook ): void {
@@ -163,10 +166,63 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		wp_add_dashboard_widget(
-			'yoohw_cos_dashboard_followup_tasks',
+			self::DASHBOARD_TASKS_WIDGET_ID,
 			__( 'Follow-up tasks', 'yoohw-customer-intelligence' ),
-			array( __CLASS__, 'render_dashboard_tasks_widget' )
+			array( __CLASS__, 'render_dashboard_tasks_widget' ),
+			null,
+			null,
+			'normal',
+			'high'
 		);
+
+		self::move_dashboard_tasks_widget_to_top();
+	}
+
+	public static function prioritize_dashboard_tasks_widget_order( $order ) {
+		if ( ! is_array( $order ) ) {
+			return $order;
+		}
+
+		foreach ( $order as $context => $ids ) {
+			if ( ! is_string( $ids ) || '' === $ids ) {
+				continue;
+			}
+
+			$ordered_ids = array_values(
+				array_filter(
+					array_map( 'trim', explode( ',', $ids ) ),
+					static function( string $id ): bool {
+						return self::DASHBOARD_TASKS_WIDGET_ID !== $id;
+					}
+				)
+			);
+
+			$order[ $context ] = implode( ',', $ordered_ids );
+		}
+
+		return $order;
+	}
+
+	private static function move_dashboard_tasks_widget_to_top(): void {
+		global $wp_meta_boxes;
+
+		$screen = get_current_screen();
+
+		if ( ! $screen || empty( $screen->id ) ) {
+			return;
+		}
+
+		$screen_id = $screen->id;
+		$widget_id = self::DASHBOARD_TASKS_WIDGET_ID;
+
+		if ( empty( $wp_meta_boxes[ $screen_id ]['normal']['high'][ $widget_id ] ) ) {
+			return;
+		}
+
+		$widget = $wp_meta_boxes[ $screen_id ]['normal']['high'][ $widget_id ];
+		unset( $wp_meta_boxes[ $screen_id ]['normal']['high'][ $widget_id ] );
+
+		$wp_meta_boxes[ $screen_id ]['normal']['high'] = array( $widget_id => $widget ) + $wp_meta_boxes[ $screen_id ]['normal']['high'];
 	}
 
 	public static function render_dashboard_tasks_widget(): void {
@@ -1062,6 +1118,7 @@ final class YoOhw_COS_Admin_Menu {
 
 		$list_table = new YoOhw_COS_Tasks_List();
 		$list_table->prepare_items();
+		$task_counts = YoOhw_COS_Tasks::get_counts();
 
 		$editing_task = array();
 
@@ -1072,10 +1129,19 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		echo '<div class="wrap yoohw-cos-admin yoohw-cos-tasks-page">';
-		echo '<h1 class="wp-heading-inline">' . esc_html__( 'Tasks', 'yoohw-customer-intelligence' ) . '</h1>';
+		echo '<div class="yoohw-cos-task-header">';
+		echo '<div class="yoohw-cos-task-header__title">';
+		echo '<span class="dashicons dashicons-clipboard" aria-hidden="true"></span>';
+		echo '<div>';
+		echo '<h1>' . esc_html__( 'Follow-up tasks', 'yoohw-customer-intelligence' ) . '</h1>';
 		echo '<p>' . esc_html__( 'Track follow-ups for customers and orders.', 'yoohw-customer-intelligence' ) . '</p>';
+		echo '</div>';
+		echo '</div>';
+		echo '<a class="button button-primary" href="#yoohw-cos-task-form">' . esc_html__( 'Add Task', 'yoohw-customer-intelligence' ) . '</a>';
+		echo '</div>';
 
 		self::render_tasks_notices();
+		self::render_tasks_summary_cards( $task_counts );
 
 		echo '<div id="col-container" class="wp-clearfix yoohw-cos-task-layout">';
 
@@ -1087,6 +1153,9 @@ final class YoOhw_COS_Admin_Menu {
 
 		echo '<div id="col-right">';
 		echo '<div class="col-wrap">';
+		echo '<div class="yoohw-cos-task-list-panel__header">';
+		echo '<h2>' . esc_html__( 'Tasks', 'yoohw-customer-intelligence' ) . '</h2>';
+		echo '</div>';
 		$list_table->views();
 		echo '<form method="post">';
 		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence-tasks" />';
@@ -1104,6 +1173,61 @@ final class YoOhw_COS_Admin_Menu {
 		echo '</div>';
 
 		echo '</div>';
+		echo '</div>';
+	}
+
+	private static function render_tasks_summary_cards( array $counts ): void {
+		$current = isset( $_GET['task_view'] ) ? sanitize_key( wp_unslash( $_GET['task_view'] ) ) : 'open';
+
+		$cards = array(
+			'open'           => array(
+				'label' => __( 'Open', 'yoohw-customer-intelligence' ),
+				'icon'  => 'dashicons-list-view',
+			),
+			'overdue'        => array(
+				'label' => __( 'Overdue', 'yoohw-customer-intelligence' ),
+				'icon'  => 'dashicons-warning',
+			),
+			'assigned_to_me' => array(
+				'label' => __( 'Assigned to me', 'yoohw-customer-intelligence' ),
+				'icon'  => 'dashicons-admin-users',
+			),
+			'completed'      => array(
+				'label' => __( 'Completed', 'yoohw-customer-intelligence' ),
+				'icon'  => 'dashicons-yes-alt',
+			),
+			'all'            => array(
+				'label' => __( 'All', 'yoohw-customer-intelligence' ),
+				'icon'  => 'dashicons-archive',
+			),
+		);
+
+		echo '<div class="yoohw-cos-task-summary">';
+
+		foreach ( $cards as $view => $card ) {
+			$count = absint( $counts[ $view ] ?? 0 );
+			$url   = add_query_arg(
+				array(
+					'page'      => 'yoohw-customer-intelligence-tasks',
+					'task_view' => $view,
+				),
+				admin_url( 'admin.php' )
+			);
+			$class = 'yoohw-cos-task-summary-card yoohw-cos-task-summary-card--' . sanitize_html_class( $view );
+
+			if ( $current === $view ) {
+				$class .= ' is-current';
+			}
+
+			echo '<a class="' . esc_attr( $class ) . '" href="' . esc_url( $url ) . '">';
+			echo '<span class="yoohw-cos-task-summary-card__label">';
+			echo '<span class="dashicons ' . esc_attr( $card['icon'] ) . '" aria-hidden="true"></span>';
+			echo esc_html( $card['label'] );
+			echo '</span>';
+			echo '<strong class="yoohw-cos-task-summary-card__value">' . esc_html( number_format_i18n( $count ) ) . '</strong>';
+			echo '</a>';
+		}
+
 		echo '</div>';
 	}
 
@@ -1238,12 +1362,13 @@ final class YoOhw_COS_Admin_Menu {
 		$selected_order_id     = absint( $task['order_id'] ?? $requested_order_id );
 		$selected_due          = YoOhw_COS_Tasks::format_due_date_for_input( $task['due_date'] ?? '' );
 
-		echo '<div class="form-wrap yoohw-cos-task-form-wrap">';
-		echo '<h2>';
+		echo '<div id="yoohw-cos-task-form" class="postbox yoohw-cos-task-form-wrap">';
+		echo '<div class="postbox-header"><h2 class="hndle">';
 		echo $is_editing
 			? esc_html__( 'Edit Task', 'yoohw-customer-intelligence' )
 			: esc_html__( 'Add New Task', 'yoohw-customer-intelligence' );
-		echo '</h2>';
+		echo '</h2></div>';
+		echo '<div class="inside">';
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 
@@ -1312,6 +1437,7 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<p>' . esc_html__( 'Optional WooCommerce order reference.', 'yoohw-customer-intelligence' ) . '</p>';
 		echo '</div>';
 
+		echo '<div class="yoohw-cos-task-form-actions">';
 		submit_button(
 			$is_editing
 				? __( 'Update Task', 'yoohw-customer-intelligence' )
@@ -1327,7 +1453,9 @@ final class YoOhw_COS_Admin_Menu {
 			echo '</a>';
 		}
 
+		echo '</div>';
 		echo '</form>';
+		echo '</div>';
 		echo '</div>';
 	}
 
