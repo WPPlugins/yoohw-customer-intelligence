@@ -2,7 +2,7 @@
 /**
  * Plugin Name: YoOhw Customer Intelligence for WooCommerce
  * Description: Unified customer intelligence and operations platform for WooCommerce.
- * Version: 1.1.1
+ * Version: 1.1.2
  * Requires at least: 6.9
  * Tested up to: 7.0
  * Requires PHP: 7.4
@@ -19,7 +19,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'YOOHW_COS_VERSION', '1.1.1' );
+define( 'YOOHW_COS_VERSION', '1.1.2' );
 define( 'YOOHW_COS_DB_VERSION', '0.1.6' );
 define( 'YOOHW_COS_FILE', __FILE__ );
 define( 'YOOHW_COS_PATH', plugin_dir_path( __FILE__ ) );
@@ -45,5 +45,6 @@ add_action(
 require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-loader.php';
 
 register_activation_hook( __FILE__, array( 'YoOhw_COS_Loader', 'activate' ) );
+register_deactivation_hook( __FILE__, array( 'YoOhw_COS_Loader', 'deactivate' ) );
 
 add_action( 'plugins_loaded', array( 'YoOhw_COS_Loader', 'init' ) );
