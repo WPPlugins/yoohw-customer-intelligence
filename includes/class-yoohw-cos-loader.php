@@ -25,6 +25,9 @@ final class YoOhw_COS_Loader {
 
 	public static function init(): void {
 		self::includes();
+		YoOhw_COS_Reset_Guard::init();
+		YoOhw_COS_Privacy_Exporter::init();
+		YoOhw_COS_Privacy_Erasure::init();
 
 		YoOhw_COS_Install::maybe_update();
 		YoOhw_COS_Migration_Runner::init();
@@ -60,18 +63,27 @@ final class YoOhw_COS_Loader {
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-install.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-db.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-commerce-metrics-policy.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-rfm.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-extensions.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-customer-facts.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-attention.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-reset-guard.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-customer-identity.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-commerce-aggregates.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-migration-runner.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-notification-ledger.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-integrations.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-customer-query.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-saved-views.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-privacy-exporter.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-privacy-erasure.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-events.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-customers.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-tags.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-notes.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-tasks.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-overview.php';
+		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-diagnostics.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-email-notifications.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-intelligence.php';
 		require_once YOOHW_COS_PATH . 'includes/class-yoohw-cos-blacklist-manager-integration.php';

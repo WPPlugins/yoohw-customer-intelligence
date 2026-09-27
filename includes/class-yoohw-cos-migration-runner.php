@@ -8,7 +8,6 @@ final class YoOhw_COS_Migration_Runner {
 
 	public const HOOK = 'yoohw_cos_run_data_migrations';
 	private const STATE_OPTION = 'yoohw_cos_data_migrations';
-	private const LOCK_OPTION = 'yoohw_cos_data_migration_lock';
 	private const BATCH_SIZE = 100;
 	private const MAX_ITEM_ATTEMPTS = 3;
 
@@ -17,7 +16,8 @@ final class YoOhw_COS_Migration_Runner {
 		self::maybe_schedule();
 	}
 
-	public static function register_upgrade( string $from_version, string $to_version ): void {
+	public static function register_upgrade( string $from_version, string $to_version ): bool {
+		if ( ! YoOhw_COS_Install::schema_is_ready() ) { return false; }
 		$state = self::get_state();
 
 		foreach ( array( 'commerce_facts_v1', 'identity_normalization_v1' ) as $superseded_id ) {
@@ -46,24 +46,64 @@ final class YoOhw_COS_Migration_Runner {
 			);
 		}
 
+		if ( '' !== $from_version && version_compare( $from_version, '0.2.2', '<' ) && ! isset( $state['commerce_currency_v3'] ) ) {
+			$state['commerce_currency_v3'] = self::new_migration_state(
+				array( 'phase' => 'orders', 'next_page' => 1, 'last_customer_id' => 0 )
+			);
+		}
+
 		if ( '' !== $from_version && version_compare( $from_version, '0.1.10', '<' ) && ! isset( $state['activity_semantics_v2'] ) ) {
 			$state['activity_semantics_v2'] = self::new_migration_state(
 				array( 'last_customer_id' => 0 )
 			);
 		}
 
-		$state['_schema'] = array(
-			'from'       => sanitize_text_field( $from_version ),
-			'to'         => sanitize_text_field( $to_version ),
-			'updated_at' => YoOhw_COS_DB::now(),
-		);
+		if ( ( $state['_schema']['to'] ?? '' ) !== $to_version ) {
+			$state['_schema'] = array(
+				'from'       => sanitize_text_field( $from_version ),
+				'to'         => sanitize_text_field( $to_version ),
+				'updated_at' => YoOhw_COS_DB::now(),
+			);
+		}
 
+		update_option( self::STATE_OPTION, $state, false );
+		self::maybe_schedule();
+		return true;
+	}
+
+	/** Recover a missing currency migration on a current-schema site with legacy facts or an old issue ledger. */
+	public static function register_missing_currency_backfill(): void {
+		$state = self::get_state();
+		if ( isset( $state['commerce_currency_v3'] ) || ! YoOhw_COS_Install::schema_is_ready() ) { return; }
+		global $wpdb;
+		$legacy_fact = $wpdb->get_var( $wpdb->prepare(
+			"SELECT 1 FROM %i WHERE policy_version < %d OR (counts_as_order = 1 AND (currency IS NULL OR currency = '')) LIMIT 1",
+			YoOhw_COS_DB::order_facts_table(), YoOhw_COS_Commerce_Metrics_Policy::VERSION
+		) );
+		if ( ! $legacy_fact && 'completed_with_issues' !== ( $state['commerce_facts_v2']['status'] ?? '' ) ) { return; }
+		$state['commerce_currency_v3'] = self::new_migration_state(
+			array( 'phase' => 'orders', 'next_page' => 1, 'last_customer_id' => 0 )
+		);
 		update_option( self::STATE_OPTION, $state, false );
 		self::maybe_schedule();
 	}
 
 	public static function run_next_batch(): void {
-		if ( ! self::acquire_lock() ) {
+		if ( ! YoOhw_COS_Install::schema_is_ready() ) { return; }
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			self::schedule_next();
+			return;
+		}
+		try {
+			self::run_next_batch_guarded(  );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function run_next_batch_guarded(  ): void {
+		$lock = self::acquire_lock();
+		if ( '' === $lock ) {
 			self::schedule_next();
 			return;
 		}
@@ -75,6 +115,9 @@ final class YoOhw_COS_Migration_Runner {
 			if ( '' === $migration_id ) {
 				return;
 			}
+			if ( self::needs_woocommerce_orders( $migration_id ) && ! self::woocommerce_orders_available() ) {
+				return;
+			}
 
 			$migration = $state[ $migration_id ];
 			$migration['status'] = 'in_progress';
@@ -83,14 +126,21 @@ final class YoOhw_COS_Migration_Runner {
 
 			if ( 'identity_normalization_v2' === $migration_id ) {
 				$migration = self::run_identity_normalization_batch( $migration );
-			} elseif ( 'commerce_facts_v2' === $migration_id ) {
-				$migration = self::run_commerce_facts_batch( $migration );
+			} elseif ( in_array( $migration_id, array( 'commerce_facts_v2', 'commerce_currency_v3' ), true ) ) {
+				$migration = self::run_commerce_facts_batch( $migration, $migration_id );
 			} else {
 				$migration = self::run_activity_semantics_batch( $migration );
 			}
 
+			// Order reconciliation may have resolved an older migration's ledger in this batch.
+			$state = self::get_state();
 			$state[ $migration_id ] = $migration;
 			update_option( self::STATE_OPTION, $state, false );
+			if ( 'completed' === ( $migration['status'] ?? '' )
+				&& ( 'commerce_currency_v3' === $migration_id
+					|| ( 'commerce_facts_v2' === $migration_id && ! isset( $state['commerce_currency_v3'] ) ) ) ) {
+				YoOhw_COS_Intelligence::invalidate_monetary_decisions();
+			}
 		} catch ( Throwable $exception ) {
 			$state = self::get_state();
 
@@ -103,7 +153,7 @@ final class YoOhw_COS_Migration_Runner {
 
 			do_action( 'yoohw_cos_data_migration_error', $exception, $migration_id ?? '' );
 		} finally {
-			self::release_lock();
+			self::release_lock( $lock );
 		}
 
 		self::maybe_schedule();
@@ -115,7 +165,42 @@ final class YoOhw_COS_Migration_Runner {
 		return is_array( $state ) ? $state : array();
 	}
 
-	private static function run_commerce_facts_batch( array $migration ): array {
+	public static function currency_backfill_is_complete(): bool {
+		if ( version_compare( (string) get_option( 'yoohw_cos_db_version', '' ), '0.2.2', '<' ) ) {
+			return false;
+		}
+		$state = self::get_state();
+		if ( isset( $state['commerce_currency_v3'] ) ) {
+			return 'completed' === ( $state['commerce_currency_v3']['status'] ?? '' );
+		}
+		return ! isset( $state['commerce_facts_v2'] )
+			|| 'completed' === ( $state['commerce_facts_v2']['status'] ?? '' );
+	}
+
+	public static function note_currency_reconciled( string $object_type, int $object_id ): void {
+		if ( ! in_array( $object_type, array( 'order', 'customer' ), true ) ) {
+			return;
+		}
+		$state = self::get_state();
+		$changed = false;
+		foreach ( array( 'commerce_facts_v2', 'commerce_currency_v3' ) as $migration_id ) {
+			if ( ! isset( $state[ $migration_id ] ) ) { continue; }
+			self::resolve_issue( $migration_id, $object_type, absint( $object_id ) );
+			if ( 'completed_with_issues' !== ( $state[ $migration_id ]['status'] ?? '' )
+				|| self::count_issues( $migration_id, 'pending' ) > 0
+				|| self::count_issues( $migration_id, 'unresolved' ) > 0 ) { continue; }
+			$state[ $migration_id ]['status'] = 'completed';
+			$state[ $migration_id ]['pending_issues'] = 0;
+			$state[ $migration_id ]['unresolved_issues'] = 0;
+			$state[ $migration_id ]['completed_at'] = YoOhw_COS_DB::now();
+			$changed = true;
+		}
+		if ( ! $changed ) { return; }
+		update_option( self::STATE_OPTION, $state, false );
+		YoOhw_COS_Intelligence::invalidate_monetary_decisions();
+	}
+
+	private static function run_commerce_facts_batch( array $migration, string $migration_id ): array {
 		$phase = sanitize_key( (string) ( $migration['phase'] ?? 'orders' ) );
 
 		if ( 'orders' === $phase ) {
@@ -127,13 +212,15 @@ final class YoOhw_COS_Migration_Runner {
 			foreach ( (array) ( $result['outcomes'] ?? array() ) as $order_id => $outcome ) {
 				$status = sanitize_key( (string) ( $outcome['status'] ?? 'retry' ) );
 				$code   = sanitize_key( (string) ( $outcome['code'] ?? 'sync_failed' ) );
+				if ( 'skipped' === $status && 'no_customer_identity' !== $code ) { $status = 'retry'; }
 
-				if ( 'success' === $status ) {
-					self::resolve_issue( 'commerce_facts_v2', 'order', absint( $order_id ) );
-					$migration['successful'] = absint( $migration['successful'] ?? 0 ) + 1;
+				if ( in_array( $status, array( 'success', 'suppressed', 'skipped' ), true ) ) {
+					if ( 'skipped' === $status ) { self::note_currency_reconciled( 'order', absint( $order_id ) ); }
+					self::resolve_issue( $migration_id, 'order', absint( $order_id ) );
+					if ( 'success' === $status ) { $migration['successful'] = absint( $migration['successful'] ?? 0 ) + 1; }
 				} else {
 					self::record_issue(
-						'commerce_facts_v2',
+						$migration_id,
 						'order',
 						absint( $order_id ),
 						$code ?: 'sync_failed',
@@ -154,7 +241,7 @@ final class YoOhw_COS_Migration_Runner {
 		}
 
 		if ( 'order_retries' === $phase ) {
-			$pending = self::retry_order_issues();
+			$pending = self::retry_order_issues( $migration_id );
 
 			if ( $pending > 0 ) {
 				$migration['pending_issues'] = $pending;
@@ -167,14 +254,14 @@ final class YoOhw_COS_Migration_Runner {
 		}
 
 		if ( 'rebuild_retries' === $phase ) {
-			$pending = self::retry_customer_rebuild_issues();
+			$pending = self::retry_customer_rebuild_issues( $migration_id );
 
 			if ( $pending > 0 ) {
 				$migration['pending_issues'] = $pending;
 				return $migration;
 			}
 
-			return self::complete_with_issue_accounting( $migration, 'commerce_facts_v2' );
+			return self::complete_with_issue_accounting( $migration, $migration_id );
 		}
 
 		global $wpdb;
@@ -192,10 +279,10 @@ final class YoOhw_COS_Migration_Runner {
 		foreach ( is_array( $ids ) ? $ids : array() as $customer_id ) {
 			$customer_id = absint( $customer_id );
 
-			if ( YoOhw_COS_Commerce_Aggregates::rebuild_customer( $customer_id ) ) {
-				self::resolve_issue( 'commerce_facts_v2', 'customer', $customer_id );
+			if ( YoOhw_COS_Commerce_Aggregates::rebuild_customer( $customer_id, 'commerce_currency_v3' === $migration_id ) ) {
+				self::resolve_issue( $migration_id, 'customer', $customer_id );
 			} else {
-				self::record_issue( 'commerce_facts_v2', 'customer', $customer_id, 'rebuild_failed', 'Customer aggregate rebuild failed.', 'pending' );
+				self::record_issue( $migration_id, 'customer', $customer_id, 'rebuild_failed', 'Customer aggregate rebuild failed.', 'pending' );
 			}
 
 			$last_id = max( $last_id, $customer_id );
@@ -309,9 +396,9 @@ final class YoOhw_COS_Migration_Runner {
 		return $migration;
 	}
 
-	private static function retry_order_issues(): int {
+	private static function retry_order_issues( string $migration_id ): int {
 		return self::retry_issues(
-			'commerce_facts_v2',
+			$migration_id,
 			'order',
 			static function( int $order_id ): array {
 				return YoOhw_COS_Customers::sync_order_for_migration( $order_id );
@@ -319,12 +406,12 @@ final class YoOhw_COS_Migration_Runner {
 		);
 	}
 
-	private static function retry_customer_rebuild_issues(): int {
+	private static function retry_customer_rebuild_issues( string $migration_id ): int {
 		return self::retry_issues(
-			'commerce_facts_v2',
+			$migration_id,
 			'customer',
-			static function( int $customer_id ): array {
-				return YoOhw_COS_Commerce_Aggregates::rebuild_customer( $customer_id )
+			static function( int $customer_id ) use ( $migration_id ): array {
+				return YoOhw_COS_Commerce_Aggregates::rebuild_customer( $customer_id, 'commerce_currency_v3' === $migration_id )
 					? array( 'status' => 'success', 'code' => '' )
 					: array( 'status' => 'retry', 'code' => 'rebuild_failed' );
 			}
@@ -378,8 +465,10 @@ final class YoOhw_COS_Migration_Runner {
 			$outcome   = $callback( $object_id );
 			$status    = sanitize_key( (string) ( $outcome['status'] ?? 'retry' ) );
 			$code      = sanitize_key( (string) ( $outcome['code'] ?? 'retry_failed' ) );
+			if ( 'skipped' === $status && 'no_customer_identity' !== $code ) { $status = 'retry'; }
 
-			if ( 'success' === $status ) {
+			if ( in_array( $status, array( 'success', 'suppressed', 'skipped' ), true ) ) {
+				if ( 'skipped' === $status && 'order' === $object_type ) { self::note_currency_reconciled( 'order', $object_id ); }
 				self::resolve_issue( $migration_id, $object_type, $object_id );
 				continue;
 			}
@@ -542,7 +631,7 @@ final class YoOhw_COS_Migration_Runner {
 	}
 
 	private static function next_pending_migration( array $state ): string {
-		foreach ( array( 'identity_normalization_v2', 'commerce_facts_v2', 'activity_semantics_v2' ) as $migration_id ) {
+		foreach ( array( 'identity_normalization_v2', 'commerce_facts_v2', 'activity_semantics_v2', 'commerce_currency_v3' ) as $migration_id ) {
 			$status = sanitize_key( (string) ( $state[ $migration_id ]['status'] ?? '' ) );
 
 			if ( in_array( $status, array( 'pending', 'in_progress' ), true ) ) {
@@ -554,28 +643,35 @@ final class YoOhw_COS_Migration_Runner {
 	}
 
 	private static function maybe_schedule(): void {
-		if ( '' !== self::next_pending_migration( self::get_state() ) && ! wp_next_scheduled( self::HOOK ) ) {
+		$migration_id = self::next_pending_migration( self::get_state() );
+		if ( '' === $migration_id || ( self::needs_woocommerce_orders( $migration_id ) && ! self::woocommerce_orders_available() ) ) {
+			return;
+		}
+		if ( ! wp_next_scheduled( self::HOOK ) ) {
 			self::schedule_next();
 		}
 	}
 
+	private static function needs_woocommerce_orders( string $migration_id ): bool {
+		return in_array( $migration_id, array( 'commerce_facts_v2', 'commerce_currency_v3' ), true );
+	}
+
+	private static function woocommerce_orders_available(): bool {
+		return function_exists( 'wc_get_orders' ) && function_exists( 'wc_get_order_statuses' );
+	}
+
 	private static function schedule_next(): void {
+		if ( ! YoOhw_COS_Install::schema_is_ready() ) { return; }
 		if ( ! wp_next_scheduled( self::HOOK ) ) {
 			wp_schedule_single_event( time() + 5, self::HOOK );
 		}
 	}
 
-	private static function acquire_lock(): bool {
-		$expires = absint( get_option( self::LOCK_OPTION, 0 ) );
-
-		if ( $expires > 0 && $expires < time() ) {
-			delete_option( self::LOCK_OPTION );
-		}
-
-		return add_option( self::LOCK_OPTION, time() + 5 * MINUTE_IN_SECONDS, '', false );
+	private static function acquire_lock(): string {
+		return YoOhw_COS_DB::acquire_work_locks( array( 'migration' ) );
 	}
 
-	private static function release_lock(): void {
-		delete_option( self::LOCK_OPTION );
+	private static function release_lock( string $handle ): void {
+		YoOhw_COS_DB::release_work_locks( $handle );
 	}
 }

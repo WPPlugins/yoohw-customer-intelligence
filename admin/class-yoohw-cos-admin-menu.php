@@ -85,6 +85,7 @@ final class YoOhw_COS_Admin_Menu {
 				'syncErrorText'             => __( 'Sync could not be completed. Please try again.', 'yoohw-customer-intelligence' ),
 				'syncNonce'                 => wp_create_nonce( 'yoohw_cos_sync_customers' ),
 				'syncRunningText'           => __( 'Syncing orders...', 'yoohw-customer-intelligence' ),
+				'syncIssuesText'            => __( 'Scan complete with issues.', 'yoohw-customer-intelligence' ),
 				'syncCompleteText'          => __( 'Sync complete.', 'yoohw-customer-intelligence' ),
 			)
 		);
@@ -234,6 +235,17 @@ final class YoOhw_COS_Admin_Menu {
 	}
 
 	public static function render_dashboard_tasks_widget(): void {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return;
+		}
+		try {
+			self::render_dashboard_tasks_widget_guarded(  );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function render_dashboard_tasks_widget_guarded(): void {
 		if ( ! current_user_can( 'manage_woocommerce' ) ) {
 			return;
 		}
@@ -343,6 +355,7 @@ final class YoOhw_COS_Admin_Menu {
 			add_query_arg(
 				array(
 					'action'    => 'yoohw_cos_complete_task',
+					YoOhw_COS_Reset_Guard::FORM_FIELD => YoOhw_COS_Reset_Guard::epoch(),
 					'task_id'   => $task_id,
 					'_redirect' => rawurlencode( admin_url( 'index.php' ) ),
 				),
@@ -639,12 +652,10 @@ final class YoOhw_COS_Admin_Menu {
 		$recent_activity    = self::get_recent_activity();
 		$attention_counts   = YoOhw_COS_Overview::get_attention_counts();
 		$priority_customers = YoOhw_COS_Overview::get_priority_customers();
-		$priority_tasks     = YoOhw_COS_Overview::get_priority_tasks();
+		$priority_tasks     = YoOhw_COS_Reset_Guard::snapshot_rows( array( 'YoOhw_COS_Overview', 'get_priority_tasks' ) );
 		$sync_state         = self::get_sync_state();
-		$refresh_state      = get_option( 'yoohw_cos_activity_semantics_recalculation', array() );
-		$refresh_state      = is_array( $refresh_state ) ? $refresh_state : array();
-		$revenue            = self::format_overview_money( (float) ( $summary['total_spent'] ?? 0 ) );
-		$average_order      = self::format_overview_money( (float) ( $summary['average_order_value'] ?? 0 ) );
+		$revenue            = YoOhw_COS_Commerce_Metrics_Policy::format_money( $summary, 'total_spent' );
+		$average_order      = YoOhw_COS_Commerce_Metrics_Policy::format_money( $summary, 'average_order_value' );
 		$customers_url      = self::get_overview_customers_url();
 
 		echo '<div class="wrap yoohw-cos-admin yoohw-cos-overview-page">';
@@ -659,7 +670,7 @@ final class YoOhw_COS_Admin_Menu {
 		echo '</div>';
 		echo '</div>';
 
-		self::render_overview_data_status( $sync_state, $refresh_state );
+		self::render_overview_data_status( YoOhw_COS_Diagnostics::snapshot() );
 		self::render_overview_notices();
 
 		if ( empty( $sync_state['last_run_at'] ) && empty( $summary['total_customers'] ) ) {
@@ -741,6 +752,9 @@ final class YoOhw_COS_Admin_Menu {
 			wp_die( esc_html__( 'You do not have permission to access this page.', 'yoohw-customer-intelligence' ) );
 		}
 
+		self::maybe_handle_saved_view_action();
+		self::maybe_redirect_customers_filter_action();
+		YoOhw_COS_Saved_Views::apply_open_request();
 		YoOhw_COS_Customer_Exporter::maybe_handle_request();
 
 		if ( isset( $_GET['customer_id'] ) ) {
@@ -750,13 +764,17 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		if (
-			! empty( $_GET['s'] )
+			! isset( $_GET['saved_view_id'] )
+			&& ! empty( $_GET['s'] )
 			&& empty( $_GET['customer_status'] )
 			&& empty( $_GET['vip_status'] )
 			&& empty( $_GET['risk_level'] )
 			&& empty( $_GET['lifecycle_stage'] )
 			&& empty( $_GET['customer_cohort'] )
 			&& empty( $_GET['customer_attention'] )
+			&& ( ! isset( $_GET['rfm_recency_max_days'] ) || '' === $_GET['rfm_recency_max_days'] )
+			&& ( ! isset( $_GET['rfm_frequency_min'] ) || '' === $_GET['rfm_frequency_min'] )
+			&& ( ! isset( $_GET['rfm_monetary_min'] ) || '' === $_GET['rfm_monetary_min'] )
 			&& ( ! self::is_loyalty_integration_active() || empty( $_GET['loyalty_level'] ) )
 			&& empty( $_GET['customer_tag'] )
 			&& empty( $_GET['customer_segment'] )
@@ -779,14 +797,22 @@ final class YoOhw_COS_Admin_Menu {
 			}
 		}
 
-		self::maybe_handle_customers_bulk_action();
+		if ( ! YoOhw_COS_Saved_Views::request_is_stale( $_REQUEST ) ) {
+			self::maybe_handle_customers_bulk_action();
+		}
 
 		$list_table = new YoOhw_COS_Customers_List();
 		$list_table->prepare_items();
 
 		echo '<div class="wrap yoohw-cos-admin yoohw-cos-customers-page">';
-		echo '<h1 class="wp-heading-inline">' . esc_html__( 'Customers', 'yoohw-customer-intelligence' ) . '</h1>';
+		echo '<div class="yoohw-cos-customers-heading"><div>';
+		echo '<h1>' . esc_html__( 'Customers', 'yoohw-customer-intelligence' ) . '</h1>';
 		echo '<p>' . esc_html__( 'Search, filter, export, and manage customer profiles synced from WooCommerce orders.', 'yoohw-customer-intelligence' ) . '</p>';
+		echo '</div><div class="yoohw-cos-customers-search">';
+		echo '<label for="yoohw-cos-customers-search">' . esc_html__( 'Search customers', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<div><input type="search" id="yoohw-cos-customers-search" name="s" form="yoohw-cos-customers-form" value="' . esc_attr( isset( $_GET['s'] ) ? sanitize_text_field( wp_unslash( $_GET['s'] ) ) : '' ) . '" /> ';
+		echo '<button type="submit" class="button" form="yoohw-cos-customers-form">' . esc_html__( 'Search', 'yoohw-customer-intelligence' ) . '</button></div></div></div>';
+		self::render_saved_views_control();
 
 		if ( isset( $_GET['yoohw_customers_bulk'] ) ) {
 			$updated      = absint( wp_unslash( $_GET['yoohw_customers_bulk'] ) );
@@ -824,18 +850,134 @@ final class YoOhw_COS_Admin_Menu {
 			echo '</p></div>';
 		}
 
+		echo '<div class="yoohw-cos-customers-views"><div class="yoohw-cos-customers-views__statuses">';
 		$list_table->views();
+		echo '</div>';
+		$list_table->render_attention_quick_views();
+		echo '</div>';
 
-		echo '<form method="post">';
+		echo '<form method="post" id="yoohw-cos-customers-form">';
+		YoOhw_COS_Reset_Guard::render_field( $list_table->selection_epoch );
 		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence" />';
 		wp_nonce_field( 'yoohw_cos_customers_bulk_action', 'yoohw_cos_customers_bulk_nonce' );
 		wp_nonce_field( 'yoohw_cos_export_customers', 'yoohw_cos_customers_export_nonce' );
 		self::render_customers_list_hidden_state();
-		$list_table->search_box( __( 'Search', 'yoohw-customer-intelligence' ), 'yoohw-cos-customers' );
+		if ( isset( $_GET['saved_view_id'] ) ) {
+			echo '<input type="hidden" name="saved_view_id" value="' . esc_attr( YoOhw_COS_Saved_Views::context_id( $_GET ) ) . '" />';
+			echo '<input type="hidden" name="saved_view_context" value="1" />';
+		}
 		$list_table->display();
 		echo '</form>';
 
 		echo '</div>';
+	}
+
+	private static function maybe_redirect_customers_filter_action(): void {
+		if ( ! self::is_post_request() || ( ! isset( $_POST['s'] ) && ! isset( $_POST['filter_action'] ) ) || isset( $_POST['yoohw_cos_export_customers'] ) || isset( $_POST['saved_view_action'] ) ) {
+			return;
+		}
+		$action = isset( $_POST['action'] ) && is_string( $_POST['action'] ) ? sanitize_key( wp_unslash( $_POST['action'] ) ) : '';
+		$action2 = isset( $_POST['action2'] ) && is_string( $_POST['action2'] ) ? sanitize_key( wp_unslash( $_POST['action2'] ) ) : '';
+		if ( ! in_array( $action, array( '', '-1' ), true ) || ! in_array( $action2, array( '', '-1' ), true ) ) {
+			return;
+		}
+		$source = wp_unslash( $_POST );
+		$args = array_merge( array( 'page' => 'yoohw-customer-intelligence' ), YoOhw_COS_Saved_Views::definition( $source ) );
+		if ( isset( $source['saved_view_id'] ) ) {
+			$args['saved_view_id'] = YoOhw_COS_Saved_Views::context_id( $source );
+			$args['saved_view_context'] = '1';
+		}
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	private static function maybe_handle_saved_view_action(): void {
+		if ( ! self::is_post_request() || ! isset( $_POST['saved_view_action'] ) ) {
+			return;
+		}
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage saved views.', 'yoohw-customer-intelligence' ) );
+		}
+		$nonce = isset( $_POST['saved_view_nonce'] ) && is_string( $_POST['saved_view_nonce'] )
+			? sanitize_text_field( wp_unslash( $_POST['saved_view_nonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'yoohw_cos_saved_view' ) ) {
+			wp_die( esc_html__( 'Saved view request could not be verified.', 'yoohw-customer-intelligence' ) );
+		}
+		$source = wp_unslash( $_POST );
+		$action = isset( $source['saved_view_action'] ) && is_string( $source['saved_view_action'] ) ? sanitize_key( $source['saved_view_action'] ) : '';
+		$id = YoOhw_COS_Saved_Views::active_id( $source );
+		$result = YoOhw_COS_Saved_Views::mutate( $action, $id, $source['saved_view_name'] ?? '', $source );
+		$notice = 'ok' === $result ? array( 'create' => 'created', 'update' => 'updated', 'rename' => 'renamed', 'delete' => 'deleted' )[ $action ] : $result;
+		$args = array( 'page' => 'yoohw-customer-intelligence', 'saved_view_notice' => $notice );
+		if ( 'delete' !== $action && '' !== $id && YoOhw_COS_Saved_Views::get( $id ) ) {
+			$args['saved_view_id'] = $id;
+			$args['saved_view_context'] = '1';
+			$args = array_merge( $args, YoOhw_COS_Saved_Views::definition( $source ) );
+		} elseif ( 'create' === $action ) {
+			$args = array_merge( $args, YoOhw_COS_Saved_Views::definition( $source ) );
+		}
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	private static function render_saved_views_control(): void {
+		$views = YoOhw_COS_Saved_Views::all();
+		$id = YoOhw_COS_Saved_Views::active_id( $_GET );
+		$active = YoOhw_COS_Saved_Views::get( $id );
+		$stale = isset( $_GET['saved_view_id'] ) && YoOhw_COS_Saved_Views::request_is_stale( $_GET );
+		$dirty = $active && ! $stale && YoOhw_COS_Saved_Views::definition( wp_unslash( $_GET ) ) !== YoOhw_COS_Saved_Views::definition( $active['definition'] );
+		$messages = array(
+			'created' => __( 'Saved view created.', 'yoohw-customer-intelligence' ),
+			'updated' => __( 'Saved view updated.', 'yoohw-customer-intelligence' ),
+			'renamed' => __( 'Saved view renamed.', 'yoohw-customer-intelligence' ),
+			'deleted' => __( 'Saved view deleted.', 'yoohw-customer-intelligence' ),
+			'permission' => __( 'Permission denied.', 'yoohw-customer-intelligence' ),
+			'missing' => __( 'Saved view was not found.', 'yoohw-customer-intelligence' ),
+			'name' => __( 'Enter a name of up to 80 characters.', 'yoohw-customer-intelligence' ),
+			'duplicate' => __( 'A saved view with this name already exists.', 'yoohw-customer-intelligence' ),
+			'limit' => __( 'You can save up to 20 views.', 'yoohw-customer-intelligence' ),
+			'invalid' => __( 'Saved view request was invalid.', 'yoohw-customer-intelligence' ),
+		);
+		$notice = isset( $_GET['saved_view_notice'] ) && is_string( $_GET['saved_view_notice'] ) ? sanitize_key( wp_unslash( $_GET['saved_view_notice'] ) ) : '';
+		if ( isset( $messages[ $notice ] ) ) {
+			echo '<div class="notice notice-' . ( in_array( $notice, array( 'created', 'updated', 'renamed', 'deleted' ), true ) ? 'success' : 'error' ) . ' is-dismissible"><p>' . esc_html( $messages[ $notice ] ) . '</p></div>';
+		}
+		echo '<section class="yoohw-cos-saved-views" aria-labelledby="yoohw-cos-saved-views-title">';
+		echo '<div class="yoohw-cos-saved-views__heading"><h2 id="yoohw-cos-saved-views-title">' . esc_html__( 'Saved Views', 'yoohw-customer-intelligence' ) . '</h2>';
+		echo '<p>' . esc_html__( 'Save and reuse filter configurations.', 'yoohw-customer-intelligence' ) . '</p></div>';
+		echo '<div class="yoohw-cos-saved-views__controls">';
+		echo '<form method="get" action="' . esc_url( admin_url( 'admin.php' ) ) . '"><input type="hidden" name="page" value="yoohw-customer-intelligence" />';
+		echo '<label class="screen-reader-text" for="yoohw-cos-saved-view-select">' . esc_html__( 'Choose a saved view', 'yoohw-customer-intelligence' ) . '</label> ';
+		echo '<select id="yoohw-cos-saved-view-select" name="saved_view_id"><option value="">' . esc_html__( 'Choose a view', 'yoohw-customer-intelligence' ) . '</option>';
+		foreach ( $views as $view_id => $view ) {
+			echo '<option value="' . esc_attr( $view_id ) . '" ' . selected( $id, $view_id, false ) . '>' . esc_html( $view['name'] ) . '</option>';
+		}
+		echo '</select> <button class="button" type="submit">' . esc_html__( 'Open', 'yoohw-customer-intelligence' ) . '</button></form>';
+		echo '<span class="yoohw-cos-saved-views__separator" aria-hidden="true"></span>';
+		echo '<form class="yoohw-cos-saved-views__save-form" method="post" action="' . esc_url( admin_url( 'admin.php?page=yoohw-customer-intelligence' ) ) . '">';
+		wp_nonce_field( 'yoohw_cos_saved_view', 'saved_view_nonce' );
+		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence" /><input type="hidden" name="saved_view_id" value="' . esc_attr( $id ) . '" />';
+		foreach ( YoOhw_COS_Saved_Views::definition( wp_unslash( $_GET ) ) as $key => $value ) {
+			echo '<input type="hidden" name="' . esc_attr( $key ) . '" value="' . esc_attr( $value ) . '" />';
+		}
+		echo '<span class="yoohw-cos-saved-views__create">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-saved-view-name">' . esc_html__( 'View name', 'yoohw-customer-intelligence' ) . '</label> ';
+		echo '<input type="text" id="yoohw-cos-saved-view-name" name="saved_view_name" maxlength="80" placeholder="' . esc_attr__( 'View name', 'yoohw-customer-intelligence' ) . '" value="" /> ';
+		echo '<button class="button" name="saved_view_action" value="create">' . esc_html__( 'Save current view', 'yoohw-customer-intelligence' ) . '</button></span> ';
+		if ( $active ) {
+			echo '<button class="button" name="saved_view_action" value="update">' . esc_html__( 'Update', 'yoohw-customer-intelligence' ) . '</button> ';
+			echo '<button class="button" name="saved_view_action" value="rename">' . esc_html__( 'Rename', 'yoohw-customer-intelligence' ) . '</button> ';
+			echo '<button class="button" name="saved_view_action" value="delete" onclick="return confirm(' . esc_attr( wp_json_encode( __( 'Delete this saved view?', 'yoohw-customer-intelligence' ) ) ) . ')">' . esc_html__( 'Delete', 'yoohw-customer-intelligence' ) . '</button>';
+		}
+		echo '</form></div>';
+		if ( $stale ) {
+			echo '<div class="notice notice-error"><p>' . esc_html__( 'This saved view has an unavailable or invalid filter. Its results and export are blocked. Correct the filters and use Update, or delete the view.', 'yoohw-customer-intelligence' ) . '</p></div>';
+		} elseif ( $active ) {
+			echo '<p class="yoohw-cos-saved-views__state"><strong>' . esc_html( $active['name'] ) . '</strong> — ' . esc_html( $dirty ? __( 'Current filters differ from this saved view.', 'yoohw-customer-intelligence' ) : __( 'Saved view active.', 'yoohw-customer-intelligence' ) ) . '</p>';
+		} else {
+			echo '<p class="yoohw-cos-saved-views__state">' . esc_html__( 'No saved view active.', 'yoohw-customer-intelligence' ) . '</p>';
+		}
+		echo '</section>';
 	}
 
 	private static function maybe_handle_customers_bulk_action(): void {
@@ -886,322 +1028,342 @@ final class YoOhw_COS_Admin_Menu {
 			return;
 		}
 
-		$customer_ids = isset( $_POST['customer_ids'] ) && is_array( $_POST['customer_ids'] )
-			? array_map( 'absint', wp_unslash( $_POST['customer_ids'] ) )
-			: array();
+		YoOhw_COS_Reset_Guard::check_bulk_size( isset( $_POST['customer_ids'] ) && is_array( $_POST['customer_ids'] ) ? $_POST['customer_ids'] : array() );
 
-		$customer_ids = array_filter( $customer_ids );
-		$customer_ids = array_filter(
-			$customer_ids,
-			static function( int $customer_id ): bool {
-				return YoOhw_COS_Customers::customer_exists( $customer_id );
-			}
-		);
+		YoOhw_COS_Reset_Guard::require_submission( $_POST );
+		try {
+			$customer_ids = isset( $_POST['customer_ids'] ) && is_array( $_POST['customer_ids'] )
+				? array_map( 'absint', wp_unslash( $_POST['customer_ids'] ) )
+				: array();
 
-		if ( empty( $customer_ids ) ) {
-			wp_safe_redirect(
-				add_query_arg(
-					self::get_customers_list_redirect_args(
-						array(
-							'yoohw_customers_bulk_err' => 'no_customers',
-						),
-						$redirect_filter_args
-					),
-					admin_url( 'admin.php' )
-				)
+			$customer_ids = array_filter( $customer_ids );
+			$customer_ids = array_filter(
+				$customer_ids,
+				static function( int $customer_id ): bool {
+					return YoOhw_COS_Customers::customer_exists( $customer_id );
+				}
 			);
-			exit;
-		}
 
-		$updated        = 0;
-		$tag_id         = 0;
-		$segment_id     = 0;
-		$target_label   = '';
-		$bulk_task_data = array();
-
-		/*
-		|--------------------------------------------------------------------------
-		| Validate tag actions
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( 'bulk_assign_tag' === $action || 'bulk_remove_tag' === $action ) {
-			$tag_id = isset( $_POST['bulk_tag_id'] )
-				? absint( wp_unslash( $_POST['bulk_tag_id'] ) )
-				: 0;
-			$tag    = $tag_id > 0 ? YoOhw_COS_Tags::get_tag( $tag_id ) : array();
-
-			if ( $tag_id <= 0 || empty( $tag ) ) {
+			if ( empty( $customer_ids ) ) {
 				wp_safe_redirect(
 					add_query_arg(
 						self::get_customers_list_redirect_args(
 							array(
-								'yoohw_customers_bulk_err' => 'missing_tag',
+								'yoohw_customers_bulk_err' => 'no_customers',
 							),
 							$redirect_filter_args
 						),
 						admin_url( 'admin.php' )
 					)
 				);
-				exit;
+				return;
 			}
 
-			$target_label = sanitize_text_field( (string) ( $tag['name'] ?? '' ) );
-		}
+			$updated        = 0;
+			$tag_id         = 0;
+			$segment_id     = 0;
+			$target_label   = '';
+			$bulk_task_data = array();
 
-		/*
-		|--------------------------------------------------------------------------
-		| Validate segment actions
-		|--------------------------------------------------------------------------
-		*/
+			/*
+			|--------------------------------------------------------------------------
+			| Validate tag actions
+			|--------------------------------------------------------------------------
+			*/
 
-		if ( 'bulk_assign_segment' === $action || 'bulk_remove_segment' === $action ) {
-			$segment_id = isset( $_POST['bulk_segment_id'] )
-				? absint( wp_unslash( $_POST['bulk_segment_id'] ) )
-				: 0;
-			$segment    = $segment_id > 0 ? YoOhw_COS_Segments::get_segment( $segment_id ) : array();
+			if ( 'bulk_assign_tag' === $action || 'bulk_remove_tag' === $action ) {
+				$tag_id = isset( $_POST['bulk_tag_id'] )
+					? absint( wp_unslash( $_POST['bulk_tag_id'] ) )
+					: 0;
+				$tag    = $tag_id > 0 ? YoOhw_COS_Tags::get_tag( $tag_id ) : array();
 
-			if ( $segment_id <= 0 || empty( $segment ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						self::get_customers_list_redirect_args(
-							array(
-								'yoohw_customers_bulk_err' => 'missing_segment',
+				if ( $tag_id <= 0 || empty( $tag ) ) {
+					wp_safe_redirect(
+						add_query_arg(
+							self::get_customers_list_redirect_args(
+								array(
+									'yoohw_customers_bulk_err' => 'missing_tag',
+								),
+								$redirect_filter_args
 							),
-							$redirect_filter_args
-						),
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
-			}
-
-			$target_label = sanitize_text_field( (string) ( $segment['name'] ?? '' ) );
-		}
-
-		if ( 'bulk_create_task' === $action ) {
-			$task_title = isset( $_POST['bulk_task_title'] )
-				? sanitize_text_field( wp_unslash( $_POST['bulk_task_title'] ) )
-				: '';
-
-			if ( '' === $task_title ) {
-				wp_safe_redirect(
-					add_query_arg(
-						self::get_customers_list_redirect_args(
-							array(
-								'yoohw_customers_bulk_err' => 'missing_task',
-							),
-							$redirect_filter_args
-						),
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
-			}
-
-			$task_due_date_raw = isset( $_POST['bulk_task_due_date'] )
-				? sanitize_text_field( wp_unslash( $_POST['bulk_task_due_date'] ) )
-				: '';
-			$task_due_date     = YoOhw_COS_Tasks::normalize_due_date( $task_due_date_raw );
-
-			if ( '' !== $task_due_date_raw && null === $task_due_date ) {
-				wp_safe_redirect(
-					add_query_arg(
-						self::get_customers_list_redirect_args(
-							array(
-								'yoohw_customers_bulk_err' => 'invalid_due_date',
-							),
-							$redirect_filter_args
-						),
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
-			}
-
-			$assigned_user_id = isset( $_POST['bulk_task_assigned_user_id'] )
-				? absint( wp_unslash( $_POST['bulk_task_assigned_user_id'] ) )
-				: 0;
-
-			if ( $assigned_user_id > 0 && ! YoOhw_COS_Tasks::is_assignable_user( $assigned_user_id ) ) {
-				wp_safe_redirect(
-					add_query_arg(
-						self::get_customers_list_redirect_args(
-							array(
-								'yoohw_customers_bulk_err' => 'invalid_assignee',
-							),
-							$redirect_filter_args
-						),
-						admin_url( 'admin.php' )
-					)
-				);
-				exit;
-			}
-
-			$bulk_task_data = array(
-				'title'            => $task_title,
-				'priority'         => isset( $_POST['bulk_task_priority'] )
-					? YoOhw_COS_Tasks::normalize_priority( sanitize_key( wp_unslash( $_POST['bulk_task_priority'] ) ) )
-					: 'normal',
-				'due_date'         => $task_due_date,
-				'assigned_user_id' => $assigned_user_id,
-				'created_by'       => get_current_user_id(),
-			);
-			$target_label   = $task_title;
-		}
-
-		/*
-		|--------------------------------------------------------------------------
-		| Assign tag
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( 'bulk_assign_tag' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if (
-					! YoOhw_COS_Tags::customer_has_tag( $customer_id, $tag_id )
-					&&
-					YoOhw_COS_Tags::assign_tag(
-						$customer_id,
-						$tag_id,
-						0,
-						false
-					)
-				) {
-					$updated++;
-				}
-			}
-		}
-
-		/*
-		|--------------------------------------------------------------------------
-		| Remove tag
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( 'bulk_remove_tag' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if (
-					YoOhw_COS_Tags::remove_tag(
-						$customer_id,
-						$tag_id,
-						false
-					)
-				) {
-					$updated++;
-				}
-			}
-		}
-
-		/*
-		|--------------------------------------------------------------------------
-		| Assign segment
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( 'bulk_assign_segment' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if (
-					! YoOhw_COS_Segments::customer_in_segment( $customer_id, $segment_id )
-					&&
-					YoOhw_COS_Segments::assign_customer(
-						$customer_id,
-						$segment_id,
-						0,
-						false
-					)
-				) {
-					$updated++;
-				}
-			}
-		}
-
-		/*
-		|--------------------------------------------------------------------------
-		| Remove segment
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( 'bulk_remove_segment' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if (
-					YoOhw_COS_Segments::remove_customer(
-						$customer_id,
-						$segment_id,
-						false
-					)
-				) {
-					$updated++;
-				}
-			}
-		}
-
-		if ( 'bulk_create_task' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				$task_id = YoOhw_COS_Tasks::create_task(
-					array_merge(
-						$bulk_task_data,
-						array(
-							'customer_id' => $customer_id,
+							admin_url( 'admin.php' )
 						)
+					);
+					return;
+				}
+
+				$target_label = sanitize_text_field( (string) ( $tag['name'] ?? '' ) );
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Validate segment actions
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( 'bulk_assign_segment' === $action || 'bulk_remove_segment' === $action ) {
+				$segment_id = isset( $_POST['bulk_segment_id'] )
+					? absint( wp_unslash( $_POST['bulk_segment_id'] ) )
+					: 0;
+				$segment    = $segment_id > 0 ? YoOhw_COS_Segments::get_segment( $segment_id ) : array();
+
+				if ( $segment_id <= 0 || empty( $segment ) ) {
+					wp_safe_redirect(
+						add_query_arg(
+							self::get_customers_list_redirect_args(
+								array(
+									'yoohw_customers_bulk_err' => 'missing_segment',
+								),
+								$redirect_filter_args
+							),
+							admin_url( 'admin.php' )
+						)
+					);
+					return;
+				}
+
+				$target_label = sanitize_text_field( (string) ( $segment['name'] ?? '' ) );
+			}
+
+			if ( 'bulk_create_task' === $action ) {
+				$task_title = isset( $_POST['bulk_task_title'] )
+					? sanitize_text_field( wp_unslash( $_POST['bulk_task_title'] ) )
+					: '';
+
+				if ( '' === $task_title ) {
+					wp_safe_redirect(
+						add_query_arg(
+							self::get_customers_list_redirect_args(
+								array(
+									'yoohw_customers_bulk_err' => 'missing_task',
+								),
+								$redirect_filter_args
+							),
+							admin_url( 'admin.php' )
+						)
+					);
+					return;
+				}
+
+				$task_due_date_raw = isset( $_POST['bulk_task_due_date'] )
+					? sanitize_text_field( wp_unslash( $_POST['bulk_task_due_date'] ) )
+					: '';
+				$task_due_date     = YoOhw_COS_Tasks::normalize_due_date( $task_due_date_raw );
+
+				if ( '' !== $task_due_date_raw && null === $task_due_date ) {
+					wp_safe_redirect(
+						add_query_arg(
+							self::get_customers_list_redirect_args(
+								array(
+									'yoohw_customers_bulk_err' => 'invalid_due_date',
+								),
+								$redirect_filter_args
+							),
+							admin_url( 'admin.php' )
+						)
+					);
+					return;
+				}
+
+				$assigned_user_id = isset( $_POST['bulk_task_assigned_user_id'] )
+					? absint( wp_unslash( $_POST['bulk_task_assigned_user_id'] ) )
+					: 0;
+
+				if ( $assigned_user_id > 0 && ! YoOhw_COS_Tasks::is_assignable_user( $assigned_user_id ) ) {
+					wp_safe_redirect(
+						add_query_arg(
+							self::get_customers_list_redirect_args(
+								array(
+									'yoohw_customers_bulk_err' => 'invalid_assignee',
+								),
+								$redirect_filter_args
+							),
+							admin_url( 'admin.php' )
+						)
+					);
+					return;
+				}
+
+				$bulk_task_data = array(
+					'title'            => $task_title,
+					'priority'         => isset( $_POST['bulk_task_priority'] )
+						? YoOhw_COS_Tasks::normalize_priority( sanitize_key( wp_unslash( $_POST['bulk_task_priority'] ) ) )
+						: 'normal',
+					'due_date'         => $task_due_date,
+					'assigned_user_id' => $assigned_user_id,
+					'created_by'       => get_current_user_id(),
+				);
+				$target_label   = $task_title;
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Assign tag
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( 'bulk_assign_tag' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if (
+						! YoOhw_COS_Tags::customer_has_tag( $customer_id, $tag_id )
+						&&
+						YoOhw_COS_Tags::assign_tag(
+							$customer_id,
+							$tag_id,
+							0,
+							false
+						)
+					) {
+						$updated++;
+					}
+				}
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Remove tag
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( 'bulk_remove_tag' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if (
+						YoOhw_COS_Tags::remove_tag(
+							$customer_id,
+							$tag_id,
+							false
+						)
+					) {
+						$updated++;
+					}
+				}
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Assign segment
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( 'bulk_assign_segment' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if (
+						! YoOhw_COS_Segments::customer_in_segment( $customer_id, $segment_id )
+						&&
+						YoOhw_COS_Segments::assign_customer(
+							$customer_id,
+							$segment_id,
+							0,
+							false
+						)
+					) {
+						$updated++;
+					}
+				}
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Remove segment
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( 'bulk_remove_segment' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if (
+						YoOhw_COS_Segments::remove_customer(
+							$customer_id,
+							$segment_id,
+							false
+						)
+					) {
+						$updated++;
+					}
+				}
+			}
+
+			if ( 'bulk_create_task' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					$task_id = YoOhw_COS_Tasks::create_task(
+						array_merge(
+							$bulk_task_data,
+							array(
+								'customer_id' => $customer_id,
+							)
+						)
+					);
+
+					if ( $task_id > 0 ) {
+						$updated++;
+					}
+				}
+			}
+
+			if ( 'bulk_archive_customer' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if ( YoOhw_COS_Customers::archive_customer( $customer_id, get_current_user_id() ) ) {
+						$updated++;
+					}
+				}
+			}
+
+			if ( 'bulk_restore_customer' === $action ) {
+				foreach ( $customer_ids as $customer_id ) {
+					if ( YoOhw_COS_Customers::restore_customer( $customer_id ) ) {
+						$updated++;
+					}
+				}
+			}
+
+			/*
+			|--------------------------------------------------------------------------
+			| Record bulk summary event
+			|--------------------------------------------------------------------------
+			*/
+
+			if ( $updated > 0 ) {
+				YoOhw_COS_Events::record(
+					array(
+						'customer_id'  => 0,
+						'event_type'   => 'bulk_customer_action',
+						'event_source' => 'customer_os',
+						'severity'     => 'info',
+						'description'  => sprintf(
+							/* translators: 1: bulk action label, 2: number of customers. */
+							__( 'Bulk customer action completed: %1$s. %2$d customers changed.', 'yoohw-customer-intelligence' ),
+							self::get_customer_bulk_action_label( $action ),
+							$updated
+						),
+						'metadata'     => array(
+							'action'       => $action,
+							'target'       => $target_label,
+							'updated'      => $updated,
+							'customer_ids' => $customer_ids,
+						),
 					)
 				);
 
-				if ( $task_id > 0 ) {
-					$updated++;
-				}
+				wp_safe_redirect(
+					add_query_arg(
+						self::get_customers_list_redirect_args(
+							array(
+								'yoohw_customers_bulk'        => $updated,
+								'yoohw_customers_bulk_action' => $action,
+								'yoohw_customers_bulk_target' => $target_label,
+							),
+							$redirect_filter_args
+						),
+						admin_url( 'admin.php' )
+					)
+				);
+				return;
 			}
-		}
-
-		if ( 'bulk_archive_customer' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if ( YoOhw_COS_Customers::archive_customer( $customer_id, get_current_user_id() ) ) {
-					$updated++;
-				}
-			}
-		}
-
-		if ( 'bulk_restore_customer' === $action ) {
-			foreach ( $customer_ids as $customer_id ) {
-				if ( YoOhw_COS_Customers::restore_customer( $customer_id ) ) {
-					$updated++;
-				}
-			}
-		}
-
-		/*
-		|--------------------------------------------------------------------------
-		| Record bulk summary event
-		|--------------------------------------------------------------------------
-		*/
-
-		if ( $updated > 0 ) {
-			YoOhw_COS_Events::record(
-				array(
-					'customer_id'  => 0,
-					'event_type'   => 'bulk_customer_action',
-					'event_source' => 'customer_os',
-					'severity'     => 'info',
-					'description'  => sprintf(
-						/* translators: 1: bulk action label, 2: number of customers. */
-						__( 'Bulk customer action completed: %1$s. %2$d customers changed.', 'yoohw-customer-intelligence' ),
-						self::get_customer_bulk_action_label( $action ),
-						$updated
-					),
-					'metadata'     => array(
-						'action'       => $action,
-						'target'       => $target_label,
-						'updated'      => $updated,
-						'customer_ids' => $customer_ids,
-					),
-				)
-			);
 
 			wp_safe_redirect(
 				add_query_arg(
 					self::get_customers_list_redirect_args(
 						array(
-							'yoohw_customers_bulk'        => $updated,
+							'yoohw_customers_bulk_err'    => 'no_changes',
 							'yoohw_customers_bulk_action' => $action,
 							'yoohw_customers_bulk_target' => $target_label,
 						),
@@ -1210,23 +1372,10 @@ final class YoOhw_COS_Admin_Menu {
 					admin_url( 'admin.php' )
 				)
 			);
-			exit;
+			return;
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
 		}
-
-		wp_safe_redirect(
-			add_query_arg(
-				self::get_customers_list_redirect_args(
-					array(
-						'yoohw_customers_bulk_err'    => 'no_changes',
-						'yoohw_customers_bulk_action' => $action,
-						'yoohw_customers_bulk_target' => $target_label,
-					),
-					$redirect_filter_args
-				),
-				admin_url( 'admin.php' )
-			)
-		);
-		exit;
 	}
 
 	private static function get_customer_bulk_action_label( string $action ): string {
@@ -1325,6 +1474,7 @@ final class YoOhw_COS_Admin_Menu {
 
 		if ( self::is_loyalty_integration_active() ) {
 			$preserve_keys[] = 'loyalty_level';
+			$preserve_keys[] = 'loyalty_score';
 		}
 
 		foreach ( $preserve_keys as $key ) {
@@ -1353,14 +1503,6 @@ final class YoOhw_COS_Admin_Menu {
 		$list_table->prepare_items();
 		$task_counts = YoOhw_COS_Tasks::get_counts();
 
-		$editing_task = array();
-
-		if ( ! empty( $_GET['task_id'] ) ) {
-			$editing_task = YoOhw_COS_Tasks::get_task(
-				absint( wp_unslash( $_GET['task_id'] ) )
-			);
-		}
-
 		echo '<div class="wrap yoohw-cos-admin yoohw-cos-tasks-page">';
 		echo '<div class="yoohw-cos-task-header">';
 		echo '<div class="yoohw-cos-task-header__title">';
@@ -1380,7 +1522,7 @@ final class YoOhw_COS_Admin_Menu {
 
 		echo '<div id="col-left">';
 		echo '<div class="col-wrap">';
-		self::render_task_form( $editing_task );
+		self::render_task_editor();
 		echo '</div>';
 		echo '</div>';
 
@@ -1391,6 +1533,7 @@ final class YoOhw_COS_Admin_Menu {
 		echo '</div>';
 		$list_table->views();
 		echo '<form method="post">';
+		YoOhw_COS_Reset_Guard::render_field( $list_table->selection_epoch );
 		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence-tasks" />';
 
 		foreach ( array( 'task_view', 'priority', 'assigned_user_id', 'customer_id', 'order_id' ) as $key ) {
@@ -1481,58 +1624,65 @@ final class YoOhw_COS_Admin_Menu {
 
 		check_admin_referer( 'bulk-yoohw_cos_tasks' );
 
-		$task_ids = isset( $_POST['task_ids'] ) && is_array( $_POST['task_ids'] )
-			? array_map( 'absint', wp_unslash( $_POST['task_ids'] ) )
-			: array();
+		YoOhw_COS_Reset_Guard::check_bulk_size( isset( $_POST['task_ids'] ) && is_array( $_POST['task_ids'] ) ? $_POST['task_ids'] : array() );
 
-		$task_ids = array_filter( $task_ids );
+		YoOhw_COS_Reset_Guard::require_submission( $_POST );
+		try {
+			$task_ids = isset( $_POST['task_ids'] ) && is_array( $_POST['task_ids'] )
+				? array_map( 'absint', wp_unslash( $_POST['task_ids'] ) )
+				: array();
 
-		if ( empty( $task_ids ) ) {
+			$task_ids = array_filter( $task_ids );
+
+			if ( empty( $task_ids ) ) {
+				wp_safe_redirect(
+					add_query_arg(
+						self::get_tasks_list_redirect_args(
+							array(
+								'yoohw_tasks_bulk_missing' => 1,
+							)
+						),
+						admin_url( 'admin.php' )
+					)
+				);
+				return;
+			}
+
+			$updated = 0;
+
+			foreach ( $task_ids as $task_id ) {
+				if ( empty( YoOhw_COS_Tasks::get_task( $task_id ) ) ) {
+					continue;
+				}
+
+				if ( 'complete' === $action && YoOhw_COS_Tasks::complete_task( $task_id ) ) {
+					$updated++;
+				}
+
+				if ( 'reopen' === $action && YoOhw_COS_Tasks::reopen_task( $task_id ) ) {
+					$updated++;
+				}
+
+				if ( 'delete' === $action && YoOhw_COS_Tasks::delete_task( $task_id ) ) {
+					$updated++;
+				}
+			}
+
 			wp_safe_redirect(
 				add_query_arg(
 					self::get_tasks_list_redirect_args(
 						array(
-							'yoohw_tasks_bulk_missing' => 1,
+							'yoohw_tasks_bulk_action' => $action,
+							'yoohw_tasks_bulk_done'   => $updated,
 						)
 					),
 					admin_url( 'admin.php' )
 				)
 			);
-			exit;
+			return;
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
 		}
-
-		$updated = 0;
-
-		foreach ( $task_ids as $task_id ) {
-			if ( empty( YoOhw_COS_Tasks::get_task( $task_id ) ) ) {
-				continue;
-			}
-
-			if ( 'complete' === $action && YoOhw_COS_Tasks::complete_task( $task_id ) ) {
-				$updated++;
-			}
-
-			if ( 'reopen' === $action && YoOhw_COS_Tasks::reopen_task( $task_id ) ) {
-				$updated++;
-			}
-
-			if ( 'delete' === $action && YoOhw_COS_Tasks::delete_task( $task_id ) ) {
-				$updated++;
-			}
-		}
-
-		wp_safe_redirect(
-			add_query_arg(
-				self::get_tasks_list_redirect_args(
-					array(
-						'yoohw_tasks_bulk_action' => $action,
-						'yoohw_tasks_bulk_done'   => $updated,
-					)
-				),
-				admin_url( 'admin.php' )
-			)
-		);
-		exit;
 	}
 
 	private static function render_tasks_notices(): void {
@@ -1587,6 +1737,17 @@ final class YoOhw_COS_Admin_Menu {
 		}
 	}
 
+	private static function render_task_editor(): void {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			echo '<p>' . esc_html( YoOhw_COS_Reset_Guard::rejection_message() ) . '</p>';
+			return;
+		}
+		try {
+			$task = ! empty( $_GET['task_id'] ) ? YoOhw_COS_Tasks::get_task( absint( wp_unslash( $_GET['task_id'] ) ) ) : array();
+			self::render_task_form( $task );
+		} finally { YoOhw_COS_Reset_Guard::leave(); }
+	}
+
 	private static function render_task_form( array $task = array() ): void {
 		$is_editing           = ! empty( $task['id'] );
 		$requested_customer_id = isset( $_GET['customer_id'] ) ? absint( wp_unslash( $_GET['customer_id'] ) ) : 0;
@@ -1604,6 +1765,8 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div class="inside">';
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
+
+		YoOhw_COS_Reset_Guard::render_field( YoOhw_COS_Reset_Guard::epoch() );
 
 		if ( $is_editing ) {
 			echo '<input type="hidden" name="action" value="yoohw_cos_update_task" />';
@@ -1911,31 +2074,7 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		if ( ! empty( $_GET['yoohw_tag_delete_block'] ) ) {
-			$tag_id = absint( wp_unslash( $_GET['yoohw_tag_delete_block'] ) );
-			$count  = isset( $_GET['tag_customer_count'] ) ? absint( wp_unslash( $_GET['tag_customer_count'] ) ) : 0;
-
-			$force_url = wp_nonce_url(
-				add_query_arg(
-					array(
-						'action' => 'yoohw_cos_delete_tag',
-						'tag_id' => $tag_id,
-						'force'  => 1,
-					),
-					admin_url( 'admin-post.php' )
-				),
-				'yoohw_cos_delete_tag'
-			);
-
-			echo '<div class="notice notice-warning"><p>';
-			printf(
-				/* translators: %s: number of customers assigned to this tag. */
-				esc_html__( 'This tag is assigned to %s customers. Delete it anyway?', 'yoohw-customer-intelligence' ),
-				esc_html( number_format_i18n( $count ) )
-			);
-			echo ' <a class="button button-small button-link-delete" href="' . esc_url( $force_url ) . '" data-yoohw-cos-confirm="' . esc_attr__( 'This will remove the tag from all assigned customers. Continue?', 'yoohw-customer-intelligence' ) . '">';
-			echo esc_html__( 'Force delete tag', 'yoohw-customer-intelligence' );
-			echo '</a>';
-			echo '</p></div>';
+			self::render_term_delete_warning( true, absint( wp_unslash( $_GET['yoohw_tag_delete_block'] ) ) );
 		}
 
 		echo '<div id="col-container" class="wp-clearfix yoohw-cos-term-layout">';
@@ -1949,6 +2088,7 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div id="col-right">';
 		echo '<div class="col-wrap">';
 		echo '<form method="post">';
+		YoOhw_COS_Reset_Guard::render_field( $list_table->selection_epoch );
 		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence-tags" />';
 		$list_table->search_box( __( 'Search tags', 'yoohw-customer-intelligence' ), 'yoohw-cos-tags' );
 		$list_table->display();
@@ -1959,6 +2099,44 @@ final class YoOhw_COS_Admin_Menu {
 		echo '</div>';
 
 		echo '</div>';
+	}
+
+	/** A warning redirect is still the original selection, not a fresh authorization. */
+	private static function render_term_delete_warning( bool $is_tag, int $term_id ): void {
+		YoOhw_COS_Reset_Guard::require_submission( $_GET );
+		try {
+			$term = $is_tag ? YoOhw_COS_Tags::get_tag( $term_id ) : YoOhw_COS_Segments::get_segment( $term_id );
+			if ( empty( $term ) ) {
+				echo '<div class="notice notice-warning"><p>' . esc_html( YoOhw_COS_Reset_Guard::rejection_message() ) . '</p></div>';
+				return;
+			}
+			$count = $is_tag ? YoOhw_COS_Tags::get_tag_customer_count( $term_id ) : YoOhw_COS_Segments::get_segment_customer_count( $term_id );
+			$kind = $is_tag ? 'tag' : 'segment';
+			$action = 'yoohw_cos_delete_' . $kind;
+			$force_url = wp_nonce_url(
+				add_query_arg(
+					array(
+						'action' => $action,
+						$kind . '_id' => $term_id,
+						'force' => 1,
+						YoOhw_COS_Reset_Guard::FORM_FIELD => wp_unslash( $_GET[ YoOhw_COS_Reset_Guard::FORM_FIELD ] ),
+					),
+					admin_url( 'admin-post.php' )
+				),
+				$action
+			);
+			echo '<div class="notice notice-warning"><p>';
+			printf(
+				/* translators: %s: number of customers assigned to this tag or segment. */
+				esc_html( $is_tag ? __( 'This tag is assigned to %s customers. Delete it anyway?', 'yoohw-customer-intelligence' ) : __( 'This segment is assigned to %s customers. Delete it anyway?', 'yoohw-customer-intelligence' ) ),
+				esc_html( number_format_i18n( $count ) )
+			);
+			echo ' <a class="button button-small button-link-delete" href="' . esc_url( $force_url ) . '" data-yoohw-cos-confirm="' . esc_attr( $is_tag ? __( 'This will remove the tag from all assigned customers. Continue?', 'yoohw-customer-intelligence' ) : __( 'This will remove the segment from all assigned customers. Continue?', 'yoohw-customer-intelligence' ) ) . '">';
+			echo esc_html( $is_tag ? __( 'Force delete tag', 'yoohw-customer-intelligence' ) : __( 'Force delete segment', 'yoohw-customer-intelligence' ) );
+			echo '</a></p></div>';
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
 	}
 
 	private static function maybe_handle_tags_bulk_action(): void {
@@ -1978,52 +2156,59 @@ final class YoOhw_COS_Admin_Menu {
 
 		check_admin_referer( 'bulk-yoohw_cos_tags' );
 
-		$tag_ids = isset( $_POST['tag_ids'] ) && is_array( $_POST['tag_ids'] )
-			? array_map( 'absint', wp_unslash( $_POST['tag_ids'] ) )
-			: array();
+		YoOhw_COS_Reset_Guard::check_bulk_size( isset( $_POST['tag_ids'] ) && is_array( $_POST['tag_ids'] ) ? $_POST['tag_ids'] : array() );
 
-		if ( empty( array_filter( $tag_ids ) ) ) {
+		YoOhw_COS_Reset_Guard::require_submission( $_POST );
+		try {
+			$tag_ids = isset( $_POST['tag_ids'] ) && is_array( $_POST['tag_ids'] )
+				? array_map( 'absint', wp_unslash( $_POST['tag_ids'] ) )
+				: array();
+
+			if ( empty( array_filter( $tag_ids ) ) ) {
+				wp_safe_redirect(
+					add_query_arg(
+						array(
+							'page'                    => 'yoohw-customer-intelligence-tags',
+							'yoohw_tags_bulk_missing' => 1,
+						),
+						admin_url( 'admin.php' )
+					)
+				);
+				return;
+			}
+
+			$deleted = 0;
+			$blocked = 0;
+
+			foreach ( array_filter( $tag_ids ) as $tag_id ) {
+				if ( ! YoOhw_COS_Tags::tag_exists( $tag_id ) ) {
+					continue;
+				}
+
+				if ( YoOhw_COS_Tags::get_tag_customer_count( $tag_id ) > 0 ) {
+					$blocked++;
+					continue;
+				}
+
+				if ( YoOhw_COS_Tags::delete_tag( $tag_id, false ) ) {
+					$deleted++;
+				}
+			}
+
 			wp_safe_redirect(
 				add_query_arg(
 					array(
-						'page'                    => 'yoohw-customer-intelligence-tags',
-						'yoohw_tags_bulk_missing' => 1,
+						'page'                     => 'yoohw-customer-intelligence-tags',
+						'yoohw_tags_bulk_deleted'  => $deleted,
+						'yoohw_tags_bulk_blocked'  => $blocked,
 					),
 					admin_url( 'admin.php' )
 				)
 			);
-			exit;
+			return;
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
 		}
-
-		$deleted = 0;
-		$blocked = 0;
-
-		foreach ( array_filter( $tag_ids ) as $tag_id ) {
-			if ( ! YoOhw_COS_Tags::tag_exists( $tag_id ) ) {
-				continue;
-			}
-
-			if ( YoOhw_COS_Tags::get_tag_customer_count( $tag_id ) > 0 ) {
-				$blocked++;
-				continue;
-			}
-
-			if ( YoOhw_COS_Tags::delete_tag( $tag_id, false ) ) {
-				$deleted++;
-			}
-		}
-
-		wp_safe_redirect(
-			add_query_arg(
-				array(
-					'page'                     => 'yoohw-customer-intelligence-tags',
-					'yoohw_tags_bulk_deleted'  => $deleted,
-					'yoohw_tags_bulk_blocked'  => $blocked,
-				),
-				admin_url( 'admin.php' )
-			)
-		);
-		exit;
 	}
 
 	private static function render_tag_form( array $tag = array() ): void {
@@ -2168,31 +2353,7 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		if ( ! empty( $_GET['yoohw_segment_delete_block'] ) ) {
-			$segment_id = absint( wp_unslash( $_GET['yoohw_segment_delete_block'] ) );
-			$count      = isset( $_GET['segment_customer_count'] ) ? absint( wp_unslash( $_GET['segment_customer_count'] ) ) : 0;
-
-			$force_url = wp_nonce_url(
-				add_query_arg(
-					array(
-						'action'     => 'yoohw_cos_delete_segment',
-						'segment_id' => $segment_id,
-						'force'      => 1,
-					),
-					admin_url( 'admin-post.php' )
-				),
-				'yoohw_cos_delete_segment'
-			);
-
-			echo '<div class="notice notice-warning"><p>';
-			printf(
-				/* translators: %s: number of customers assigned to this segment. */
-				esc_html__( 'This segment is assigned to %s customers. Delete it anyway?', 'yoohw-customer-intelligence' ),
-				esc_html( number_format_i18n( $count ) )
-			);
-			echo ' <a class="button button-small button-link-delete" href="' . esc_url( $force_url ) . '" data-yoohw-cos-confirm="' . esc_attr__( 'This will remove the segment from all assigned customers. Continue?', 'yoohw-customer-intelligence' ) . '">';
-			echo esc_html__( 'Force delete segment', 'yoohw-customer-intelligence' );
-			echo '</a>';
-			echo '</p></div>';
+			self::render_term_delete_warning( false, absint( wp_unslash( $_GET['yoohw_segment_delete_block'] ) ) );
 		}
 
 		if ( isset( $_GET['yoohw_segment_updated'] ) ) {
@@ -2226,6 +2387,7 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div id="col-right">';
 		echo '<div class="col-wrap">';
 		echo '<form method="post">';
+		YoOhw_COS_Reset_Guard::render_field( $list_table->selection_epoch );
 		echo '<input type="hidden" name="page" value="yoohw-customer-intelligence-segments" />';
 		$list_table->search_box( __( 'Search segments', 'yoohw-customer-intelligence' ), 'yoohw-cos-segments' );
 		$list_table->display();
@@ -2255,52 +2417,59 @@ final class YoOhw_COS_Admin_Menu {
 
 		check_admin_referer( 'bulk-yoohw_cos_segments' );
 
-		$segment_ids = isset( $_POST['segment_ids'] ) && is_array( $_POST['segment_ids'] )
-			? array_map( 'absint', wp_unslash( $_POST['segment_ids'] ) )
-			: array();
+		YoOhw_COS_Reset_Guard::check_bulk_size( isset( $_POST['segment_ids'] ) && is_array( $_POST['segment_ids'] ) ? $_POST['segment_ids'] : array() );
 
-		if ( empty( array_filter( $segment_ids ) ) ) {
+		YoOhw_COS_Reset_Guard::require_submission( $_POST );
+		try {
+			$segment_ids = isset( $_POST['segment_ids'] ) && is_array( $_POST['segment_ids'] )
+				? array_map( 'absint', wp_unslash( $_POST['segment_ids'] ) )
+				: array();
+
+			if ( empty( array_filter( $segment_ids ) ) ) {
+				wp_safe_redirect(
+					add_query_arg(
+						array(
+							'page'                        => 'yoohw-customer-intelligence-segments',
+							'yoohw_segments_bulk_missing' => 1,
+						),
+						admin_url( 'admin.php' )
+					)
+				);
+				return;
+			}
+
+			$deleted = 0;
+			$blocked = 0;
+
+			foreach ( array_filter( $segment_ids ) as $segment_id ) {
+				if ( ! YoOhw_COS_Segments::segment_exists( $segment_id ) ) {
+					continue;
+				}
+
+				if ( YoOhw_COS_Segments::get_segment_customer_count( $segment_id ) > 0 ) {
+					$blocked++;
+					continue;
+				}
+
+				if ( YoOhw_COS_Segments::delete_segment( $segment_id, false ) ) {
+					$deleted++;
+				}
+			}
+
 			wp_safe_redirect(
 				add_query_arg(
 					array(
-						'page'                        => 'yoohw-customer-intelligence-segments',
-						'yoohw_segments_bulk_missing' => 1,
+						'page'                         => 'yoohw-customer-intelligence-segments',
+						'yoohw_segments_bulk_deleted'  => $deleted,
+						'yoohw_segments_bulk_blocked'  => $blocked,
 					),
 					admin_url( 'admin.php' )
 				)
 			);
-			exit;
+			return;
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
 		}
-
-		$deleted = 0;
-		$blocked = 0;
-
-		foreach ( array_filter( $segment_ids ) as $segment_id ) {
-			if ( ! YoOhw_COS_Segments::segment_exists( $segment_id ) ) {
-				continue;
-			}
-
-			if ( YoOhw_COS_Segments::get_segment_customer_count( $segment_id ) > 0 ) {
-				$blocked++;
-				continue;
-			}
-
-			if ( YoOhw_COS_Segments::delete_segment( $segment_id, false ) ) {
-				$deleted++;
-			}
-		}
-
-		wp_safe_redirect(
-			add_query_arg(
-				array(
-					'page'                         => 'yoohw-customer-intelligence-segments',
-					'yoohw_segments_bulk_deleted'  => $deleted,
-					'yoohw_segments_bulk_blocked'  => $blocked,
-				),
-				admin_url( 'admin.php' )
-			)
-		);
-		exit;
 	}
 
 	private static function render_segment_form( array $segment = array() ): void {
@@ -2396,24 +2565,18 @@ final class YoOhw_COS_Admin_Menu {
 		$readiness  = self::get_setup_readiness( $sync_state );
 
 		self::render_setup_panel( $readiness, $sync_state, $stats );
+		self::render_diagnostics( YoOhw_COS_Diagnostics::snapshot() );
 
 		if ( isset( $_GET['yoohw_cos_processed'] ) ) {
-			$processed = absint( wp_unslash( $_GET['yoohw_cos_processed'] ) );
-			$has_more  = ! empty( $_GET['yoohw_cos_has_more'] );
-
-			echo '<div class="notice notice-success is-dismissible"><p>';
+			$summary = self::get_sync_status_summary( $sync_state );
+			echo '<div class="notice notice-' . ( 'good' === $summary['type'] ? 'success' : 'warning' ) . ' is-dismissible"><p>';
+			echo esc_html( $summary['detail'] ) . ' ';
 			printf(
-				/* translators: %s: number of orders processed by customer sync. */
-				esc_html__( 'Customer sync completed. %s orders processed in this batch.', 'yoohw-customer-intelligence' ),
-				esc_html( number_format_i18n( $processed ) )
+				/* translators: 1: successful orders, 2: retryable orders, 3: unresolved orders in this batch. */
+				esc_html__( 'Last batch: %1$d successful, %2$d retryable, %3$d unresolved.', 'yoohw-customer-intelligence' ),
+				esc_html( (string) absint( $sync_state['last_processed'] ) ), esc_html( (string) absint( $sync_state['last_retryable'] ) ), esc_html( (string) absint( $sync_state['last_unresolved'] ) )
 			);
 			echo '</p></div>';
-
-			if ( ! $has_more ) {
-				echo '<div class="notice notice-info is-dismissible"><p>';
-				echo esc_html__( 'No more orders found. Customer sync appears to be complete.', 'yoohw-customer-intelligence' );
-				echo '</p></div>';
-			}
 		}
 
 		if ( ! empty( $_GET['yoohw_cos_reset'] ) ) {
@@ -2508,13 +2671,11 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div class="yoohw-cos-operation__body">';
 		echo '<h3>' . esc_html__( 'Sync center', 'yoohw-customer-intelligence' ) . '</h3>';
 
-		$query_next_page = isset( $_GET['yoohw_cos_next_page'] ) ? absint( wp_unslash( $_GET['yoohw_cos_next_page'] ) ) : 1;
 		$query_has_more  = ! empty( $_GET['yoohw_cos_has_more'] );
-		$stored_has_more = ! empty( $sync_state['has_more'] );
-		$has_more        = $query_has_more || $stored_has_more;
-		$next_page       = $query_has_more ? $query_next_page : absint( $sync_state['next_page'] ?? 1 );
+		$has_more        = ! empty( $sync_state['has_more'] );
+		$next_page       = absint( $sync_state['next_page'] ?? 1 );
 		$next_page       = $has_more ? max( 1, $next_page ) : 1;
-		$sync_auto_submit = $query_has_more && ! empty( $_GET['yoohw_cos_auto_sync'] );
+		$sync_auto_submit = $has_more && $query_has_more && ! empty( $_GET['yoohw_cos_auto_sync'] );
 		$sync_percent    = absint( $sync_state['percent'] ?? 0 );
 
 		if ( 'completed' === $sync_state['status'] && empty( $sync_state['has_more'] ) && ! empty( $sync_state['last_run_at'] ) ) {
@@ -2645,10 +2806,11 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div class="yoohw-cos-operation-row yoohw-cos-operation-row--danger">';
 		echo '<div class="yoohw-cos-operation-row__content">';
 		echo '<h4>' . esc_html__( 'Reset customer data', 'yoohw-customer-intelligence' ) . '</h4>';
-		echo '<p>' . esc_html__( 'Clear normalized customer data. WooCommerce orders and WordPress users are not deleted.', 'yoohw-customer-intelligence' ) . '</p>';
+		echo '<p>' . esc_html__( 'Clear normalized customer data and invalidate old CRM order links. WooCommerce orders and WordPress users are not deleted. If interrupted, retry Reset before syncing again; then rebuild customer data using Sync orders.', 'yoohw-customer-intelligence' ) . '</p>';
 		echo '</div>';
 		echo '<form class="yoohw-cos-operation-form" method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" data-yoohw-cos-confirm="' . esc_attr__( 'Are you sure you want to reset customer data?', 'yoohw-customer-intelligence' ) . '">';
 		echo '<input type="hidden" name="action" value="yoohw_cos_reset_data" />';
+		echo '<input type="hidden" name="yoohw_cos_reset_epoch" value="' . esc_attr( YoOhw_COS_Reset_Guard::epoch() ) . '" />';
 		wp_nonce_field( 'yoohw_cos_reset_data' );
 
 		submit_button(
@@ -2933,9 +3095,13 @@ final class YoOhw_COS_Admin_Menu {
 			$state = array();
 		}
 
+		// Legacy scans did not record outcome counts; require a fresh run rather than infer success.
+		$legacy_outcomes = ! isset( $state['total_retryable'], $state['total_unresolved'] ) && ( ! empty( $state['last_run_at'] ) || get_option( 'yoohw_cos_last_sync_at', '' ) );
+		if ( ! isset( $state['total_retryable'], $state['total_unresolved'] ) ) { $state = array(); }
+
 		$status = isset( $state['status'] ) ? sanitize_key( (string) $state['status'] ) : 'not_started';
 
-		if ( ! in_array( $status, array( 'not_started', 'in_progress', 'completed' ), true ) ) {
+		if ( ! in_array( $status, array( 'not_started', 'in_progress', 'completed', 'completed_with_issues' ), true ) ) {
 			$status = 'not_started';
 		}
 
@@ -2953,17 +3119,24 @@ final class YoOhw_COS_Admin_Menu {
 			$state['last_scanned']   = 0;
 		}
 
-		$legacy_last_sync_at = get_option( 'yoohw_cos_last_sync_at', '' );
+		$legacy_last_sync_at = ''; // An old timestamp alone is not outcome evidence.
 
 		return array(
 			'status'          => $status,
+			'legacy_outcomes' => (bool) $legacy_outcomes,
 			'sync_order'      => YoOhw_COS_Customers::SYNC_ORDER === $sync_order ? $sync_order : '',
 			'batch_size'      => absint( $state['batch_size'] ?? 200 ),
 			'last_page'       => absint( $state['last_page'] ?? 0 ),
 			'next_page'       => absint( $state['next_page'] ?? 1 ),
 			'last_processed'  => absint( $state['last_processed'] ?? 0 ),
+			'last_retryable' => absint( $state['last_retryable'] ?? 0 ),
+			'last_unresolved' => absint( $state['last_unresolved'] ?? 0 ),
+			'last_issues' => absint( $state['last_issues'] ?? 0 ),
 			'last_scanned'    => absint( $state['last_scanned'] ?? 0 ),
 			'total_processed' => absint( $state['total_processed'] ?? 0 ),
+			'total_retryable' => absint( $state['total_retryable'] ?? 0 ),
+			'total_unresolved' => absint( $state['total_unresolved'] ?? 0 ),
+			'total_issues' => absint( $state['total_issues'] ?? 0 ),
 			'total_scanned'   => absint( $state['total_scanned'] ?? 0 ),
 			'total_orders'    => absint( $state['total_orders'] ?? 0 ),
 			'percent'         => absint( $state['percent'] ?? 0 ),
@@ -3068,6 +3241,10 @@ final class YoOhw_COS_Admin_Menu {
 	}
 
 	private static function get_sync_status_summary( array $sync_state ): array {
+		if ( ! empty( $sync_state['legacy_outcomes'] ) ) {
+			return array( 'label' => __( 'Needs new scan', 'yoohw-customer-intelligence' ), 'type' => 'warning', 'detail' => __( 'Previous scan has no outcome counts. Run a new scan.', 'yoohw-customer-intelligence' ) );
+		}
+
 		if ( empty( $sync_state['last_run_at'] ) ) {
 			return array(
 				'label'  => __( 'Not synced', 'yoohw-customer-intelligence' ),
@@ -3082,6 +3259,10 @@ final class YoOhw_COS_Admin_Menu {
 				'type'   => 'warning',
 				'detail' => __( 'More orders are ready to process', 'yoohw-customer-intelligence' ),
 			);
+		}
+
+		if ( 'completed_with_issues' === $sync_state['status'] || ! empty( $sync_state['total_issues'] ) ) {
+			return array( 'label' => __( 'Needs attention', 'yoohw-customer-intelligence' ), 'type' => 'warning', 'detail' => __( 'Scan complete with issues.', 'yoohw-customer-intelligence' ) );
 		}
 
 		return array(
@@ -3117,7 +3298,7 @@ final class YoOhw_COS_Admin_Menu {
 		self::render_readiness_item( __( 'WooCommerce', 'yoohw-customer-intelligence' ), $readiness['woocommerce'] );
 		self::render_readiness_item( __( 'HPOS', 'yoohw-customer-intelligence' ), $readiness['hpos'] );
 		self::render_readiness_item( __( 'Database', 'yoohw-customer-intelligence' ), $readiness['database'] );
-		self::render_readiness_item( __( 'Order sync', 'yoohw-customer-intelligence' ), $sync_status );
+		self::render_readiness_item( __( 'Order sync', 'yoohw-customer-intelligence' ), $sync_status, true );
 		echo '</div>';
 
 		if ( empty( $sync_state['last_run_at'] ) && empty( $stats['total_customers'] ) ) {
@@ -3134,13 +3315,13 @@ final class YoOhw_COS_Admin_Menu {
 		echo '</div>';
 	}
 
-	private static function render_readiness_item( string $label, array $status ): void {
-		echo '<div class="yoohw-cos-readiness-item">';
+	private static function render_readiness_item( string $label, array $status, bool $order_sync = false ): void {
+		echo '<div class="yoohw-cos-readiness-item"' . ( $order_sync ? ' data-yoohw-cos-order-sync-summary' : '' ) . '>';
 		echo '<div class="yoohw-cos-readiness-item__label">' . esc_html( $label ) . '</div>';
-		echo wp_kses_post( self::render_status_pill( (string) ( $status['label'] ?? '' ), (string) ( $status['type'] ?? 'info' ) ) );
+		echo '<span class="yoohw-cos-sync-status-value">' . wp_kses_post( self::render_status_pill( (string) ( $status['label'] ?? '' ), (string) ( $status['type'] ?? 'info' ) ) ) . '</span>';
 
 		if ( ! empty( $status['detail'] ) ) {
-			echo '<div class="yoohw-cos-readiness-item__detail">' . esc_html( (string) $status['detail'] ) . '</div>';
+			echo '<div class="yoohw-cos-readiness-item__detail"' . ( $order_sync ? ' data-yoohw-cos-sync-message' : '' ) . '>' . esc_html( (string) $status['detail'] ) . '</div>';
 		}
 
 		echo '</div>';
@@ -3152,7 +3333,7 @@ final class YoOhw_COS_Admin_Menu {
 
 		echo '<p>' . esc_html__( 'Import and normalize customer data from existing WooCommerce orders.', 'yoohw-customer-intelligence' ) . '</p>';
 
-		if ( empty( $sync_state['last_run_at'] ) ) {
+		if ( empty( $sync_state['last_run_at'] ) && empty( $sync_state['legacy_outcomes'] ) ) {
 			echo '<div class="notice notice-warning inline"><p>';
 			echo esc_html__( 'Order sync has not run yet. Start sync to create customer profiles from existing WooCommerce orders.', 'yoohw-customer-intelligence' );
 			echo '</p></div>';
@@ -3167,13 +3348,13 @@ final class YoOhw_COS_Admin_Menu {
 		}
 
 		$progress_message = empty( $sync_state['last_run_at'] )
-			? __( 'Ready to sync.', 'yoohw-customer-intelligence' )
-			: ( $has_more ? __( 'Sync is in progress.', 'yoohw-customer-intelligence' ) : __( 'Sync complete.', 'yoohw-customer-intelligence' ) );
+			? ( ! empty( $sync_state['legacy_outcomes'] ) ? $summary['detail'] : __( 'Ready to sync.', 'yoohw-customer-intelligence' ) )
+			: ( $has_more ? __( 'Sync is in progress.', 'yoohw-customer-intelligence' ) : ( ! empty( $sync_state['total_issues'] ) ? __( 'Scan complete with issues.', 'yoohw-customer-intelligence' ) : __( 'Sync complete.', 'yoohw-customer-intelligence' ) ) );
 
 		echo '<div class="yoohw-cos-sync-progress" data-yoohw-cos-sync-progress aria-live="polite">';
 		echo '<div class="yoohw-cos-progress-header">';
 		echo '<span data-yoohw-cos-sync-message>' . esc_html( $progress_message ) . '</span>';
-		echo '<strong data-yoohw-cos-sync-percent>' . esc_html( number_format_i18n( $sync_percent ) ) . '%</strong>';
+		echo '<span>' . esc_html__( 'Scan progress:', 'yoohw-customer-intelligence' ) . ' <strong data-yoohw-cos-sync-percent>' . esc_html( number_format_i18n( $sync_percent ) ) . '%</strong></span>';
 		echo '</div>';
 		echo '<div class="yoohw-cos-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' . esc_attr( $sync_percent ) . '" data-yoohw-cos-progress-track>';
 		echo '<span class="yoohw-cos-progress-bar" data-yoohw-cos-progress-bar style="width:' . esc_attr( $sync_percent ) . '%;"></span>';
@@ -3181,7 +3362,10 @@ final class YoOhw_COS_Admin_Menu {
 		echo '<div class="yoohw-cos-progress-counts">';
 		echo '<span>' . esc_html__( 'Orders scanned:', 'yoohw-customer-intelligence' ) . ' <strong class="yoohw-cos-sync-total-scanned">' . esc_html( number_format_i18n( absint( $sync_state['total_scanned'] ) ) ) . '</strong></span>';
 		echo '<span>' . esc_html__( 'Total orders:', 'yoohw-customer-intelligence' ) . ' <strong class="yoohw-cos-sync-total-orders">' . ( $sync_state['total_orders'] > 0 ? esc_html( number_format_i18n( absint( $sync_state['total_orders'] ) ) ) : '&mdash;' ) . '</strong></span>';
-		echo '<span>' . esc_html__( 'Profiles updated:', 'yoohw-customer-intelligence' ) . ' <strong class="yoohw-cos-sync-total-processed">' . esc_html( number_format_i18n( absint( $sync_state['total_processed'] ) ) ) . '</strong></span>';
+		echo '<span>' . esc_html__( 'Orders successful:', 'yoohw-customer-intelligence' ) . ' <strong class="yoohw-cos-sync-total-processed">' . esc_html( number_format_i18n( absint( $sync_state['total_processed'] ) ) ) . '</strong></span>';
+		foreach ( array( 'retryable' => __( 'Retryable:', 'yoohw-customer-intelligence' ), 'unresolved' => __( 'Unresolved:', 'yoohw-customer-intelligence' ), 'issues' => __( 'Total issues:', 'yoohw-customer-intelligence' ) ) as $key => $label ) {
+			echo '<span>' . esc_html( $label ) . ' <strong class="yoohw-cos-sync-total-' . esc_attr( $key ) . '">' . esc_html( number_format_i18n( $sync_state[ 'total_' . $key ] ) ) . '</strong></span>';
+		}
 		echo '</div>';
 		echo '</div>';
 
@@ -3189,8 +3373,11 @@ final class YoOhw_COS_Admin_Menu {
 		self::render_status_table_row( __( 'Status', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-status-value">' . self::render_status_pill( (string) $summary['label'], (string) $summary['type'] ) . '</span>' );
 		self::render_status_table_row( __( 'Batch size', 'yoohw-customer-intelligence' ), number_format_i18n( absint( $sync_state['batch_size'] ) ) );
 		self::render_status_table_row( __( 'Last batch scanned', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-last-scanned">' . esc_html( number_format_i18n( absint( $sync_state['last_scanned'] ) ) ) . '</span>' );
+		foreach ( array( 'processed' => __( 'Last batch successful', 'yoohw-customer-intelligence' ), 'retryable' => __( 'Last batch retryable', 'yoohw-customer-intelligence' ), 'unresolved' => __( 'Last batch unresolved', 'yoohw-customer-intelligence' ), 'issues' => __( 'Last batch issues', 'yoohw-customer-intelligence' ) ) as $key => $label ) {
+			self::render_status_table_row( $label, '<span class="yoohw-cos-sync-last-' . esc_attr( $key ) . '">' . esc_html( number_format_i18n( $sync_state[ 'last_' . $key ] ) ) . '</span>' );
+		}
 		self::render_status_table_row( __( 'Orders scanned', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-total-scanned">' . esc_html( number_format_i18n( absint( $sync_state['total_scanned'] ) ) ) . '</span>' );
-		self::render_status_table_row( __( 'Customer profiles updated', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-total-processed">' . esc_html( number_format_i18n( absint( $sync_state['total_processed'] ) ) ) . '</span>' );
+		self::render_status_table_row( __( 'Orders successful', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-total-processed">' . esc_html( number_format_i18n( absint( $sync_state['total_processed'] ) ) ) . '</span>' );
 		self::render_status_table_row( __( 'Total orders', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-total-orders">' . ( $sync_state['total_orders'] > 0 ? esc_html( number_format_i18n( absint( $sync_state['total_orders'] ) ) ) : '&mdash;' ) . '</span>' );
 		self::render_status_table_row( __( 'Resume page', 'yoohw-customer-intelligence' ), '<span class="yoohw-cos-sync-resume-page">' . ( $has_more ? esc_html( number_format_i18n( $next_page ) ) : '&mdash;' ) . '</span>' );
 		self::render_status_table_row( __( 'Last sync run', 'yoohw-customer-intelligence' ), YoOhw_COS_DB::format_admin_date( $sync_state['last_run_at'], '&mdash;' ) );
@@ -3233,56 +3420,59 @@ final class YoOhw_COS_Admin_Menu {
 		return '<span class="yoohw-cos-status-pill yoohw-cos-status-pill--' . esc_attr( $type ) . '">' . esc_html( $label ) . '</span>';
 	}
 
-	private static function render_overview_data_status( array $sync_state, array $refresh_state ): void {
-		$last_full_sync = sanitize_text_field( (string) ( $sync_state['last_run_at'] ?? '' ) );
-		$last_updated   = sanitize_text_field( (string) get_option( 'yoohw_cos_customer_data_updated_at', '' ) );
-		$full_sync_time = YoOhw_COS_DB::date_timestamp( $last_full_sync );
-		$updated_time   = YoOhw_COS_DB::date_timestamp( $last_updated );
-		$last_run_at    = $updated_time > $full_sync_time ? $last_updated : $last_full_sync;
-		$last_timestamp = max( $full_sync_time, $updated_time );
-		$stale_days     = max( 1, absint( apply_filters( 'yoohw_cos_overview_stale_sync_days', 7 ) ) );
-		$age_seconds    = $last_timestamp ? max( 0, current_time( 'timestamp' ) - $last_timestamp ) : 0;
-		$is_stale       = $last_timestamp && $age_seconds >= ( $stale_days * DAY_IN_SECONDS );
-		$is_syncing     = ! empty( $sync_state['has_more'] ) || 'in_progress' === (string) ( $sync_state['status'] ?? '' );
-		$refresh_status = sanitize_key( (string) ( $refresh_state['status'] ?? '' ) );
-		$type           = 'success';
-		$icon           = 'yes-alt';
-
-		if ( empty( $last_run_at ) ) {
-			$type    = 'warning';
-			$icon    = 'warning';
-			$message = __( 'Customer data has not been synced yet.', 'yoohw-customer-intelligence' );
-		} elseif ( $is_syncing ) {
-			$type    = 'info';
-			$icon    = 'update';
-			$message = __( 'Order sync is in progress. Dashboard totals may continue to change.', 'yoohw-customer-intelligence' );
-		} elseif ( $is_stale ) {
-			$type    = 'warning';
-			$icon    = 'clock';
-			$message = sprintf(
-				/* translators: %s: date of the last customer sync. */
-				__( 'No customer data changes have been recorded since %s. Run sync if store history changed outside normal WooCommerce flows.', 'yoohw-customer-intelligence' ),
-				YoOhw_COS_DB::format_admin_date( $last_run_at, '&mdash;' )
-			);
-		} else {
-			$message = sprintf(
-				/* translators: %s: date of the last customer sync. */
-				__( 'Customer data is current. Last updated %s.', 'yoohw-customer-intelligence' ),
-				YoOhw_COS_DB::format_admin_date( $last_run_at, '&mdash;' )
-			);
-		}
-
+	private static function render_overview_data_status( array $diagnostics ): void {
+		$status = $diagnostics['status'];
+		$type = 'ready' === $status ? 'success' : ( 'working' === $status ? 'info' : 'warning' );
 		echo '<div class="yoohw-cos-overview-data-status yoohw-cos-overview-data-status--' . esc_attr( $type ) . '">';
-		echo '<span class="dashicons dashicons-' . esc_attr( $icon ) . '" aria-hidden="true"></span>';
-		echo '<span>' . wp_kses_post( $message ) . '</span>';
-
-		if ( in_array( $refresh_status, array( 'pending', 'in_progress' ), true ) ) {
-			echo '<span class="yoohw-cos-overview-data-status__refresh">';
-			echo esc_html__( 'Customer classifications are being refreshed in the background.', 'yoohw-customer-intelligence' );
-			echo '</span>';
+		echo '<span class="dashicons dashicons-chart-area" aria-hidden="true"></span>';
+		echo '<span><strong>' . esc_html( ucfirst( $status ) ) . '.</strong> ';
+		/* translators: 1: number of active customer profiles, 2: number of recognized order facts. */
+		echo esc_html( sprintf( __( '%1$d active profiles, %2$d order facts. Background work can take time to converge.', 'yoohw-customer-intelligence' ), $diagnostics['data']['active_profiles'], $diagnostics['data']['order_facts'] ) ) . '</span>';
+		if ( $diagnostics['actionable'] ) {
+			/* translators: %s: comma-separated diagnostic action names. */
+			echo '<span>' . esc_html( sprintf( __( 'Check: %s.', 'yoohw-customer-intelligence' ), implode( ', ', $diagnostics['actionable'] ) ) ) . '</span>';
 		}
-
+		echo '<a href="' . esc_url( admin_url( 'admin.php?page=yoohw-customer-intelligence-settings#yoohw-cos-diagnostics' ) ) . '">' . esc_html__( 'View diagnostics', 'yoohw-customer-intelligence' ) . '</a>';
 		echo '</div>';
+	}
+
+	private static function render_diagnostics( array $diagnostics ): void {
+		echo '<div id="yoohw-cos-diagnostics" class="postbox"><div class="postbox-header"><h2 class="hndle">' . esc_html__( 'Diagnostics', 'yoohw-customer-intelligence' ) . '</h2></div><div class="inside">';
+		echo '<p>' . esc_html__( 'Read-only state at page load. A scheduled WP-Cron event does not prove that work ran.', 'yoohw-customer-intelligence' ) . '</p>';
+		$rows = array(
+			'Health' => ucfirst( $diagnostics['status'] ),
+			'Schema' => $diagnostics['schema']['status'] . ' (' . $diagnostics['schema']['stored_version'] . ' → ' . $diagnostics['schema']['target_version'] . ')',
+			'Schema requirements' => implode( ', ', $diagnostics['schema']['requirements'] ),
+			'Profiles / active / archived' => implode( ' / ', array( $diagnostics['data']['profiles'], $diagnostics['data']['active_profiles'], $diagnostics['data']['archived_profiles'] ) ),
+			'Order facts / open tasks / overdue tasks' => implode( ' / ', array( $diagnostics['data']['order_facts'], $diagnostics['data']['open_tasks'], $diagnostics['data']['overdue_tasks'] ) ),
+			'Order sync' => $diagnostics['sync']['status'] . ' — ' . $diagnostics['sync']['scanned'] . ' scanned, ' . $diagnostics['sync']['processed'] . ' processed, ' . $diagnostics['sync']['retryable'] . ' retryable, ' . $diagnostics['sync']['unresolved'] . ' unresolved',
+			'Order sync legacy outcomes' => $diagnostics['sync']['legacy_outcomes'] ? 'Outcome counts unavailable; run a new sync to verify' : 'No legacy outcome gap',
+			'Order sync last updated at' => $diagnostics['sync']['last_run_at'],
+			'Order sync completed at' => $diagnostics['sync']['completed_at'],
+			'Currency' => ( $diagnostics['currency']['backfill_complete'] ? 'Backfill complete' : 'Converging' ) . ' — ' . $diagnostics['currency']['store_currency'],
+			'Active profiles: comparable / mixed / unknown' => implode( ' / ', array( $diagnostics['data']['comparable'], $diagnostics['data']['mixed'], $diagnostics['data']['unknown'] ) ),
+			'Active profiles with outdated commerce metrics' => $diagnostics['data']['outdated_metrics'],
+			'WooCommerce blocks migration' => $diagnostics['woocommerce_blocks_migration'] ? 'Yes' : 'No evidence',
+			'Intelligence generation' => $diagnostics['intelligence']['generation'],
+			'Active profiles: current / stale / currency unavailable' => implode( ' / ', array( $diagnostics['data']['current_generation'], $diagnostics['data']['stale_generation'], $diagnostics['data']['currency_unready'] ) ),
+			'Intelligence freshness worker' => $diagnostics['intelligence']['worker']['status'] . ' — cursor ' . $diagnostics['intelligence']['worker']['cursor'] . ( $diagnostics['intelligence']['worker']['generation_matches'] ? ', current generation' : ', generation not verified' ),
+			'Activity recalculation worker' => $diagnostics['intelligence']['activity_worker']['status'] . ' — ' . $diagnostics['intelligence']['activity_worker']['scanned'] . ' scanned, ' . $diagnostics['intelligence']['activity_worker']['updated'] . ' updated, page ' . $diagnostics['intelligence']['activity_worker']['next_page'],
+			'Customer data updated at' => $diagnostics['intelligence']['data_updated_at'],
+			'Reset boundary' => $diagnostics['reset']['status'],
+			'Privacy suppression' => $diagnostics['privacy']['evaluable'] ? 'Evaluable, ' . $diagnostics['privacy']['receipts'] . ' receipts' : 'Unavailable',
+			'DISABLE_WP_CRON' => $diagnostics['disable_wp_cron'] ? 'On' : 'Off',
+		);
+		foreach ( $diagnostics['migrations'] as $id => $migration ) {
+			$rows[ 'Migration: ' . $id ] = $migration['status'] . ' / ' . $migration['phase'] . ' — ' . $migration['processed'] . ' processed, page ' . $migration['next_page'] . ', ' . $migration['pending_issues'] . ' pending, ' . $migration['unresolved_issues'] . ' unresolved';
+		}
+		foreach ( $diagnostics['cron'] as $name => $cron ) {
+			$rows[ 'WP-Cron: ' . $name ] = $cron['scheduled'] ? $cron['next_site_time'] . ( $cron['overdue'] ? ' (overdue)' : '' ) : 'Not scheduled';
+		}
+		echo '<table class="widefat striped"><tbody>';
+		foreach ( $rows as $label => $value ) {
+			echo '<tr><th scope="row">' . esc_html( $label ) . '</th><td>' . esc_html( '' === (string) $value ? '—' : (string) $value ) . '</td></tr>';
+		}
+		echo '</tbody></table></div></div>';
 	}
 
 	private static function render_overview_notices(): void {
@@ -3531,7 +3721,7 @@ final class YoOhw_COS_Admin_Menu {
 				echo '</div>';
 				echo '</div>';
 				echo '<div class="yoohw-cos-priority-customer__commerce">';
-				echo '<strong>' . wp_kses_post( self::format_overview_money( (float) ( $customer['total_spent'] ?? 0 ) ) ) . '</strong>';
+				echo '<strong>' . wp_kses_post( YoOhw_COS_Commerce_Metrics_Policy::format_money( $customer, 'total_spent' ) ) . '</strong>';
 				echo '<span>' . esc_html( sprintf(
 					/* translators: %s: number of customer orders. */
 					_n( '%s order', '%s orders', absint( $customer['total_orders'] ?? 0 ), 'yoohw-customer-intelligence' ),
@@ -3638,6 +3828,7 @@ final class YoOhw_COS_Admin_Menu {
 			add_query_arg(
 				array(
 					'action'    => 'yoohw_cos_complete_task',
+					YoOhw_COS_Reset_Guard::FORM_FIELD => $task[ YoOhw_COS_Reset_Guard::FORM_FIELD ] ?? 'invalid',
 					'task_id'   => $task_id,
 					'_redirect' => rawurlencode( admin_url( 'admin.php?page=yoohw-customer-intelligence-overview' ) ),
 				),
@@ -3923,15 +4114,21 @@ final class YoOhw_COS_Admin_Menu {
 			'lifecycle_stage',
 			'customer_cohort',
 			'customer_attention',
+			'rfm_recency_max_days',
+			'rfm_frequency_min',
+			'rfm_monetary_min',
 			'customer_tag',
 			'customer_segment',
 			'paged',
+			'saved_view_id',
+			'saved_view_context',
 			'orderby',
 			'order',
 		);
 
 		if ( self::is_loyalty_integration_active() ) {
 			$preserve_keys[] = 'loyalty_level';
+			$preserve_keys[] = 'loyalty_score';
 		}
 
 		foreach ( $preserve_keys as $key ) {
@@ -3942,12 +4139,17 @@ final class YoOhw_COS_Admin_Menu {
 			$value = $source[ $key ];
 
 			if ( is_array( $value ) ) {
+				if ( 0 === strpos( $key, 'rfm_' ) ) {
+					$args[ $key ] = 'invalid';
+				}
 				continue;
 			}
 
-			$args[ $key ] = is_numeric( $value )
-				? absint( $value )
-				: sanitize_text_field( $value );
+			if ( 0 === strpos( $key, 'rfm_' ) ) {
+				$args[ $key ] = YoOhw_COS_Customer_Query::sanitize_args( array( $key => $value ) )[ $key ];
+			} else {
+				$args[ $key ] = is_numeric( $value ) ? absint( $value ) : sanitize_text_field( $value );
+			}
 		}
 
 		return $args;

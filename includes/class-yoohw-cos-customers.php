@@ -8,10 +8,13 @@ final class YoOhw_COS_Customers {
 	public const RISK_SCORE_REFRESH_HOOK = 'yoohw_cos_refresh_risk_score_cache';
 	public const ORDER_SYNC_RETRY_HOOK = 'yoohw_cos_retry_order_sync';
 	private const RISK_SCORE_REFRESH_BATCH_SIZE = 250;
+	private static $updating_orders = array();
+	private static $persisting_order_links = array();
 
 	public static function init(): void {
 		add_action( 'woocommerce_checkout_order_processed', array( __CLASS__, 'sync_from_order_id' ), 20 );
 		add_action( 'woocommerce_order_status_changed', array( __CLASS__, 'sync_from_order_id' ), 20 );
+		add_action( 'woocommerce_update_order', array( __CLASS__, 'sync_persisted_order_update' ), 20 );
 		add_action( 'woocommerce_order_refunded', array( __CLASS__, 'sync_from_order_id' ), 20, 1 );
 		add_action( 'woocommerce_refund_deleted', array( __CLASS__, 'sync_after_refund_deleted' ), 20, 2 );
 		add_action( 'woocommerce_before_delete_order', array( __CLASS__, 'remove_deleted_order_contribution' ), 20, 2 );
@@ -23,6 +26,31 @@ final class YoOhw_COS_Customers {
 		self::maybe_schedule_risk_score_cache_refresh();
 	}
 
+	/** Observe persisted CRUD updates in both WooCommerce stores; never consume the saving object. */
+	public static function sync_persisted_order_update( int $order_id ): void {
+		// HPOS may perform a full save between our link/epoch metadata writes.
+		if ( isset( self::$persisting_order_links[ $order_id ] ) ) {
+			return;
+		}
+		if ( isset( self::$updating_orders[ $order_id ] ) ) {
+			// A nested save may contain new state. Coalesce it onto the existing bounded retry.
+			self::schedule_failed_order_sync( new RuntimeException( 'Nested order update deferred.' ), $order_id, 0 );
+			return;
+		}
+		self::$updating_orders[ $order_id ] = true;
+		try {
+			self::invalidate_order_object_cache( $order_id );
+			$order = wc_get_order( $order_id );
+			if ( $order instanceof WC_Order && 'shop_order' === $order->get_type() ) {
+				self::sync_from_order( $order );
+			}
+		} catch ( Throwable $exception ) {
+			self::schedule_failed_order_sync( $exception, $order_id, 0 );
+		} finally {
+			unset( self::$updating_orders[ $order_id ] );
+		}
+	}
+
 	public static function sync_from_order_id( int $order_id ): int {
 		if ( ! function_exists( 'wc_get_order' ) ) {
 			return 0;
@@ -31,6 +59,10 @@ final class YoOhw_COS_Customers {
 		$order = wc_get_order( $order_id );
 
 		if ( ! $order || ! $order instanceof WC_Order ) {
+			// The existing retry hook also finishes cleanup after a contended delete.
+			if ( false === $order ) {
+				self::remove_deleted_order_contribution( $order_id, null );
+			}
 			return 0;
 		}
 
@@ -52,10 +84,17 @@ final class YoOhw_COS_Customers {
 			return;
 		}
 
-		$customer_id = YoOhw_COS_Commerce_Aggregates::remove_order( $order_id );
-
-		if ( $customer_id > 0 ) {
-			self::mark_customer_data_updated();
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			self::schedule_failed_order_sync( new RuntimeException( 'Order deletion cleanup deferred by Reset boundary.' ), $order_id, 0 );
+			return;
+		}
+		try {
+			$customer_id = YoOhw_COS_Commerce_Aggregates::remove_order( $order_id );
+			if ( $customer_id > 0 ) {
+				self::mark_customer_data_updated();
+			}
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
 		}
 	}
 
@@ -70,6 +109,18 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function sync_from_order( WC_Order $order ): int {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			self::schedule_failed_order_sync( new RuntimeException( 'Reset boundary busy or changed.' ), $order->get_id(), 0 );
+			return 0;
+		}
+		try {
+			return self::sync_from_order_guarded( $order );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function sync_from_order_guarded( WC_Order $order ): int {
 		$source_order = $order;
 		$order_id = absint( $order->get_id() );
 		self::invalidate_order_object_cache( $order_id );
@@ -83,58 +134,84 @@ final class YoOhw_COS_Customers {
 		$wp_user_id = absint( $identity['wp_user_id'] );
 		$email      = (string) $identity['email'];
 		$phone      = (string) $identity['phone'];
+		$suppressed = YoOhw_COS_Privacy_Erasure::is_suppressed( $identity );
+		if ( null !== $suppressed && $suppressed ) {
+			// Terminal skip: the source order remains, with no CRM target or retry.
+			wp_clear_scheduled_hook( self::ORDER_SYNC_RETRY_HOOK, array( $order_id ) );
+			return 0;
+		}
+		if ( null === $suppressed ) {
+			self::schedule_failed_order_sync( new RuntimeException( 'Privacy suppression state unavailable.' ), $order_id, 0 );
+			return 0;
+		}
+
 		$order_date = $order->get_date_created() ? $order->get_date_created()->date( 'Y-m-d H:i:s' ) : YoOhw_COS_DB::now();
 		$resolution = YoOhw_COS_Customer_Identity::resolve( $identity );
 		$customer_id = absint( $resolution['customer_id'] ?? 0 );
 		$identity_lock = '';
 
-		if ( ! empty( $resolution['conflicts'] ) ) {
-			self::record_identity_conflict( $resolution, $order_id );
+		try {
+			if ( $customer_id <= 0 && empty( $resolution['conflicts'] ) ) {
+				$identity_lock = YoOhw_COS_Customer_Identity::acquire_creation_lock( $identity );
+
+				if ( '' === $identity_lock ) {
+					if ( $wp_user_id > 0 || '' !== $email || '' !== $phone ) {
+						self::schedule_failed_order_sync( new RuntimeException( 'Customer identity creation is busy.' ), $order_id, 0 );
+					}
+					return 0;
+				}
+
+				$resolution  = YoOhw_COS_Customer_Identity::resolve( $identity );
+				$customer_id = absint( $resolution['customer_id'] ?? 0 );
+
 		}
 
-		if ( $customer_id <= 0 && empty( $resolution['conflicts'] ) ) {
-			$identity_lock = YoOhw_COS_Customer_Identity::acquire_creation_lock( $identity );
+			$existing     = $customer_id > 0 ? self::get_customer( $customer_id ) : array();
+			$last_activity_date = self::get_last_activity_date_for_sync( $customer_id, $order_date );
 
-			if ( '' === $identity_lock ) {
+			if ( $customer_id <= 0 && ! empty( $resolution['conflicts'] ) ) {
+				self::record_identity_conflict( $resolution, $order_id );
 				return 0;
 			}
 
-			$resolution  = YoOhw_COS_Customer_Identity::resolve( $identity );
-			$customer_id = absint( $resolution['customer_id'] ?? 0 );
+			$data = array(
+				'first_name'          => sanitize_text_field( $order->get_billing_first_name() ),
+				'last_name'           => sanitize_text_field( $order->get_billing_last_name() ),
+				'display_name'        => trim( $order->get_formatted_billing_full_name() ),
+				'last_activity_date'  => $last_activity_date,
+				'updated_at'          => YoOhw_COS_DB::now(),
+			);
 
+			$data = array_merge( $data, self::get_identity_updates_for_sync( $existing, $identity, (string) ( $resolution['matched_by'] ?? '' ) ) );
+
+			$data = apply_filters( 'yoohw_cos_customer_sync_data', $data, $order, $customer_id );
+			$data = is_array( $data ) ? $data : array();
+
+			$stored_suppression = $customer_id > 0 ? YoOhw_COS_Privacy_Erasure::is_suppressed( $existing ) : false;
+			$next_suppression = YoOhw_COS_Privacy_Erasure::is_suppressed( array_merge( $existing, $data ) );
+			if ( true === $stored_suppression || true === $next_suppression ) {
+				wp_clear_scheduled_hook( self::ORDER_SYNC_RETRY_HOOK, array( $order_id ) );
+				return 0; // Terminal: a phone or stale link must not adopt an erased identity.
+			}
+			if ( null === $stored_suppression || null === $next_suppression ) {
+				self::schedule_failed_order_sync( new RuntimeException( 'Privacy suppression state unavailable.' ), $order_id, $customer_id );
+				return 0;
+			}
 			if ( ! empty( $resolution['conflicts'] ) ) {
 				self::record_identity_conflict( $resolution, $order_id );
 			}
-		}
+			if ( $customer_id > 0 ) {
+				if ( ! self::update_customer( $customer_id, $data ) ) {
+					self::schedule_failed_order_sync( new RuntimeException( 'Customer update failed.' ), $order_id, $customer_id );
+					return 0;
+				}
+			} else {
+				$customer_id = self::create_customer( $data );
+			}
 
-		$existing     = $customer_id > 0 ? self::get_customer( $customer_id ) : array();
-		$last_activity_date = self::get_last_activity_date_for_sync( $customer_id, $order_date );
-
-		if ( $customer_id <= 0 && ! empty( $resolution['conflicts'] ) ) {
+		} finally {
 			YoOhw_COS_Customer_Identity::release_creation_lock( $identity_lock );
-			return 0;
 		}
-
-		$data = array(
-			'first_name'          => sanitize_text_field( $order->get_billing_first_name() ),
-			'last_name'           => sanitize_text_field( $order->get_billing_last_name() ),
-			'display_name'        => trim( $order->get_formatted_billing_full_name() ),
-			'last_activity_date'  => $last_activity_date,
-			'updated_at'          => YoOhw_COS_DB::now(),
-		);
-
-		$data = array_merge( $data, self::get_identity_updates_for_sync( $existing, $identity, (string) ( $resolution['matched_by'] ?? '' ) ) );
-
-		$data = apply_filters( 'yoohw_cos_customer_sync_data', $data, $order, $customer_id );
-		$data = is_array( $data ) ? $data : array();
-
-		if ( $customer_id > 0 ) {
-			self::update_customer( $customer_id, $data );
-		} else {
-			$customer_id = self::create_customer( $data );
-		}
-
-		YoOhw_COS_Customer_Identity::release_creation_lock( $identity_lock );
 
 		if ( $customer_id <= 0 ) {
 			return 0;
@@ -149,11 +226,21 @@ final class YoOhw_COS_Customers {
 		$affected_customer_ids = array_map( 'absint', (array) ( $metrics['_affected_customer_ids'] ?? array( $customer_id ) ) );
 		unset( $metrics['_affected_customer_ids'] );
 
+		$refresh_failed = false;
 		foreach ( array_values( array_unique( array_filter( $affected_customer_ids ) ) ) as $affected_customer_id ) {
-			self::refresh_derived_intelligence( $affected_customer_id, $affected_customer_id === $customer_id ? $order : null );
+			if ( ! self::refresh_derived_intelligence( $affected_customer_id, $affected_customer_id === $customer_id ? $order : null ) ) {
+				$refresh_failed = true;
+			}
+		}
+		if ( $refresh_failed ) {
+			YoOhw_COS_Intelligence::invalidate_monetary_decisions();
+			self::schedule_failed_order_sync( new RuntimeException( 'Derived intelligence refresh failed.' ), $order_id, $customer_id );
 		}
 
-		self::maybe_link_order_to_customer( $order, $customer_id );
+		if ( ! self::maybe_link_order_to_customer( $order, $customer_id ) ) {
+			self::schedule_failed_order_sync( new RuntimeException( 'CRM link persistence failed.' ), $order_id, $customer_id );
+			return 0;
+		}
 
 		if ( $source_order !== $order ) {
 			$source_order->read_meta_data( true );
@@ -276,6 +363,17 @@ final class YoOhw_COS_Customers {
 
 	/** Recalculate all persisted intelligence derived from customer commerce/activity. */
 	public static function refresh_derived_intelligence( int $customer_id, ?WC_Order $order = null ): bool {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return false;
+		}
+		try {
+			return self::refresh_derived_intelligence_guarded( $customer_id, $order );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function refresh_derived_intelligence_guarded( int $customer_id, ?WC_Order $order = null ): bool {
 		global $wpdb;
 
 		$customer_id = absint( $customer_id );
@@ -309,6 +407,8 @@ final class YoOhw_COS_Customers {
 
 		$data = array(
 			'last_activity_date' => $last_activity ?: null,
+			'intelligence_currency_ready' => 1,
+			'intelligence_generation' => YoOhw_COS_Intelligence::get_scoring_generation(),
 			'customer_status'    => YoOhw_COS_Intelligence::calculate_customer_status( $customer ),
 			'lifecycle_stage'    => YoOhw_COS_Intelligence::calculate_lifecycle_stage( $customer ),
 			'vip_status'         => YoOhw_COS_Intelligence::calculate_vip_status( $customer ),
@@ -332,17 +432,17 @@ final class YoOhw_COS_Customers {
 		return $updated;
 	}
 
-	private static function maybe_link_order_to_customer( WC_Order $order, int $customer_id ): void {
+	private static function maybe_link_order_to_customer( WC_Order $order, int $customer_id ): bool {
 		$customer_id = absint( $customer_id );
 
 		if ( $customer_id <= 0 ) {
-			return;
+			return false;
 		}
 
 		$persisted_customer_ids = YoOhw_COS_Customer_Identity::get_persisted_order_customer_ids( $order );
 
 		if ( 1 === count( $persisted_customer_ids ) && $customer_id === absint( $persisted_customer_ids[0] ) ) {
-			return;
+			return true;
 		}
 
 		self::invalidate_order_object_cache( $order->get_id() );
@@ -354,7 +454,76 @@ final class YoOhw_COS_Customers {
 
 		$canonical_order->delete_meta_data( self::ORDER_CUSTOMER_META_KEY );
 		$canonical_order->add_meta_data( self::ORDER_CUSTOMER_META_KEY, $customer_id, true );
-		$canonical_order->save();
+		$canonical_order->update_meta_data( YoOhw_COS_Reset_Guard::META_KEY, YoOhw_COS_Reset_Guard::epoch() . ':' . $customer_id );
+		$order_id = $canonical_order->get_id();
+		$already_writing = isset( self::$persisting_order_links[ $order_id ] );
+		self::$persisting_order_links[ $order_id ] = true;
+		try {
+			$canonical_order->save_meta_data();
+		} finally {
+			if ( ! $already_writing ) { unset( self::$persisting_order_links[ $order_id ] ); }
+		}
+		return array( $customer_id ) === YoOhw_COS_Customer_Identity::get_persisted_order_customer_ids( $canonical_order );
+	}
+
+	/** Read only the two plugin-owned link keys through the active Woo data store. */
+	public static function order_link_state_for_erasure( int $order_id ): ?array {
+		if ( ! function_exists( 'wc_get_order' ) ) { return null; }
+		self::invalidate_order_object_cache( $order_id );
+		$order = wc_get_order( $order_id );
+		if ( false === $order ) { return array( 'missing' => true, 'has_link' => false, 'customer_ids' => array(), 'fingerprint' => '' ); }
+		if ( ! $order instanceof WC_Order ) { return null; }
+		$raw_metadata = $order->get_data_store()->read_meta( $order );
+		if ( ! is_array( $raw_metadata ) ) { return null; }
+		$customer_ids = array();
+		$epochs = array();
+		foreach ( $raw_metadata as $meta ) {
+			$value = is_object( $meta ) && method_exists( $meta, 'get_data' ) ? $meta->get_data() : $meta;
+			$key = is_array( $value ) ? (string) ( $value['meta_key'] ?? $value['key'] ?? '' ) : (string) ( $value->meta_key ?? $value->key ?? '' );
+			$raw = is_array( $value ) ? ( $value['meta_value'] ?? $value['value'] ?? null ) : ( $value->meta_value ?? $value->value ?? null );
+			if ( self::ORDER_CUSTOMER_META_KEY === $key ) {
+				$raw_link = maybe_unserialize( $raw );
+				if ( ! ( is_int( $raw_link ) || ( is_string( $raw_link ) && preg_match( '/^[1-9][0-9]*$/D', $raw_link ) ) ) || (int) $raw_link <= 0 ) { return null; }
+				$customer_ids[] = (int) $raw_link;
+			} elseif ( YoOhw_COS_Reset_Guard::META_KEY === $key ) {
+				$epoch = maybe_unserialize( $raw );
+				if ( ! is_string( $epoch ) ) { return null; }
+				$epochs[] = $epoch;
+			}
+		}
+		sort( $customer_ids, SORT_NUMERIC );
+		sort( $epochs, SORT_STRING );
+		return array( 'missing' => false, 'has_link' => (bool) ( $customer_ids || $epochs ), 'customer_ids' => $customer_ids, 'fingerprint' => hash( 'sha256', wp_json_encode( array( $customer_ids, $epochs ) ) ) );
+	}
+
+	/** Remove only the CRM link for this subject, using the active Woo data store. */
+	public static function unlink_order_for_erasure( int $order_id, int $customer_id, string $expected_fingerprint = '' ): bool {
+		$state = self::order_link_state_for_erasure( $order_id );
+		if ( null === $state ) { return false; }
+		if ( $state['missing'] ) { return true; }
+		if ( '' !== $expected_fingerprint && $expected_fingerprint !== $state['fingerprint'] ) { return false; }
+		foreach ( $state['customer_ids'] as $linked_id ) {
+			if ( $linked_id !== $customer_id ) { return false; }
+		}
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof WC_Order ) { return false; }
+		$order->delete_meta_data( self::ORDER_CUSTOMER_META_KEY );
+		$order->delete_meta_data( YoOhw_COS_Reset_Guard::META_KEY );
+		self::$persisting_order_links[ $order_id ] = true;
+		try { $order->save_meta_data(); }
+		catch ( Throwable $exception ) { return false; }
+		finally { unset( self::$persisting_order_links[ $order_id ] ); }
+		self::invalidate_order_object_cache( $order_id );
+		$fresh = wc_get_order( $order_id );
+		if ( ! $fresh instanceof WC_Order ) { return false; }
+		$metadata = $fresh->get_data_store()->read_meta( $fresh );
+		if ( ! is_array( $metadata ) ) { return false; }
+		foreach ( $metadata as $meta ) {
+			$value = is_object( $meta ) && method_exists( $meta, 'get_data' ) ? $meta->get_data() : $meta;
+			$key = is_array( $value ) ? (string) ( $value['meta_key'] ?? $value['key'] ?? '' ) : (string) ( $value->meta_key ?? $value->key ?? '' );
+			if ( in_array( $key, array( self::ORDER_CUSTOMER_META_KEY, YoOhw_COS_Reset_Guard::META_KEY ), true ) ) { return false; }
+		}
+		return true;
 	}
 
 	private static function invalidate_order_object_cache( int $order_id ): void {
@@ -437,6 +606,17 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function create_customer( array $data ): int {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return 0;
+		}
+		try {
+			return self::create_customer_guarded( $data );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function create_customer_guarded( array $data ): int {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
@@ -444,6 +624,7 @@ final class YoOhw_COS_Customers {
 		$data['created_at'] = $data['created_at'] ?? YoOhw_COS_DB::now();
 		$data['updated_at'] = $data['updated_at'] ?? YoOhw_COS_DB::now();
 		$prepared           = self::prepare_customer_data( $data );
+		if ( false !== YoOhw_COS_Privacy_Erasure::is_suppressed( $prepared ) ) { return 0; }
 
 		$inserted = $wpdb->insert(
 			$table,
@@ -455,12 +636,25 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function update_customer( int $customer_id, array $data ): bool {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return false;
+		}
+		try {
+			return self::update_customer_guarded( $customer_id, $data );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function update_customer_guarded( int $customer_id, array $data ): bool {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
 
 		$data['updated_at'] = YoOhw_COS_DB::now();
 		$prepared           = self::prepare_customer_data( $data );
+		$existing = self::get_customer( $customer_id );
+		if ( empty( $existing ) || false !== YoOhw_COS_Privacy_Erasure::is_suppressed( $existing ) || false !== YoOhw_COS_Privacy_Erasure::is_suppressed( array_merge( $existing, $prepared ) ) ) { return false; }
 
 		$updated = $wpdb->update(
 			$table,
@@ -517,7 +711,11 @@ final class YoOhw_COS_Customers {
 			'total_orders'        => '%d',
 			'total_spent'         => '%f',
 			'average_order_value' => '%f',
+			'money_state'       => '%s',
+			'money_currency'    => '%s',
 			'commerce_metrics_version' => '%d',
+			'intelligence_currency_ready' => '%d',
+			'intelligence_generation' => '%s',
 			'risk_score'          => '%f',
 			'trust_score'         => '%f',
 			'loyalty_score'       => '%f',
@@ -637,7 +835,7 @@ final class YoOhw_COS_Customers {
 			ARRAY_A
 		);
 
-		return is_array( $customer ) ? $customer : array();
+		return is_array( $customer ) ? YoOhw_COS_Intelligence::safe_customer_decisions( $customer ) : array();
 	}
 
 	public static function customer_exists( int $customer_id ): bool {
@@ -660,6 +858,17 @@ final class YoOhw_COS_Customers {
 	 * migration retry and unresolved accounting.
 	 */
 	public static function sync_existing_orders_with_outcomes( int $limit = 200, int $page = 1 ): array {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return array( 'processed' => 0, 'scanned' => 0, 'has_more' => true, 'next_page' => $page, 'outcomes' => array() );
+		}
+		try {
+			return self::sync_existing_orders_with_outcomes_guarded( $limit, $page );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function sync_existing_orders_with_outcomes_guarded( int $limit = 200, int $page = 1 ): array {
 		if ( ! function_exists( 'wc_get_orders' ) ) {
 			return array(
 				'processed' => 0,
@@ -726,15 +935,39 @@ final class YoOhw_COS_Customers {
 		if ( ! $order instanceof WC_Order || $order instanceof WC_Order_Refund ) {
 			$outcome = array( 'status' => 'unresolved', 'code' => 'order_unavailable' );
 		} else {
-			$resolution = YoOhw_COS_Customer_Identity::resolve( YoOhw_COS_Customer_Identity::from_order( $order ) );
-
-			if ( empty( $resolution['customer_id'] ) && ! empty( $resolution['conflicts'] ) ) {
-				$outcome = array( 'status' => 'unresolved', 'code' => 'identity_conflict' );
+			$identity = YoOhw_COS_Customer_Identity::from_order( $order );
+			$suppressed = YoOhw_COS_Privacy_Erasure::is_suppressed( $identity );
+			if ( true === $suppressed ) {
+				$outcome = array( 'status' => 'suppressed', 'code' => 'privacy_suppressed' );
+			} elseif ( null === $suppressed ) {
+				$outcome = array( 'status' => 'retry', 'code' => 'privacy_state_unavailable' );
+			} elseif ( ! array_filter( $identity ) ) {
+				global $wpdb;
+				$fact = $wpdb->get_var( $wpdb->prepare(
+					'SELECT 1 FROM %i WHERE order_id = %d LIMIT 1', YoOhw_COS_DB::order_facts_table(), $order_id
+				) );
+				$outcome = $wpdb->last_error ? array( 'status' => 'retry', 'code' => 'fact_lookup_failed' )
+					: ( $fact ? array( 'status' => 'retry', 'code' => 'linked_order_missing_identity' )
+						: array( 'status' => 'skipped', 'code' => 'no_customer_identity' ) );
 			} else {
-				$customer_id = self::sync_from_order( $order );
-				$outcome = $customer_id > 0
-					? array( 'status' => 'success', 'customer_id' => $customer_id, 'code' => '' )
-					: array( 'status' => 'retry', 'code' => 'sync_failed' );
+				$resolution = YoOhw_COS_Customer_Identity::resolve( $identity );
+				$resolved_customer_id = absint( $resolution['customer_id'] ?? 0 );
+				$resolved_suppression = $resolved_customer_id > 0
+					? YoOhw_COS_Privacy_Erasure::is_suppressed( self::get_customer( $resolved_customer_id ) )
+					: false;
+
+				if ( true === $resolved_suppression ) {
+					$outcome = array( 'status' => 'suppressed', 'code' => 'privacy_suppressed' );
+				} elseif ( null === $resolved_suppression ) {
+					$outcome = array( 'status' => 'retry', 'code' => 'privacy_state_unavailable' );
+				} elseif ( empty( $resolution['customer_id'] ) && ! empty( $resolution['conflicts'] ) ) {
+					$outcome = array( 'status' => 'unresolved', 'code' => 'identity_conflict' );
+				} else {
+					$customer_id = self::sync_from_order( $order );
+					$outcome = $customer_id > 0
+						? array( 'status' => 'success', 'customer_id' => $customer_id, 'code' => '' )
+						: array( 'status' => 'retry', 'code' => 'sync_failed' );
+				}
 			}
 		}
 
@@ -769,62 +1002,88 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function get_stats(): array {
-		global $wpdb;
-
-		$table = YoOhw_COS_DB::customers_table();
-
-		$total_customers = (int) $wpdb->get_var(
-			$wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE archived_at IS NULL', $table )
-		);
-
-		$total_orders = (int) $wpdb->get_var(
-			$wpdb->prepare( 'SELECT SUM(total_orders) FROM %i WHERE archived_at IS NULL', $table )
-		);
-
-		$total_spent = (float) $wpdb->get_var(
-			$wpdb->prepare( 'SELECT SUM(total_spent) FROM %i WHERE archived_at IS NULL', $table )
-		);
-
+		$summary = YoOhw_COS_Overview::get_summary();
 		return array(
-			'total_customers' => $total_customers,
-			'total_orders'    => $total_orders,
-			'total_spent'     => $total_spent,
+			'total_customers' => $summary['total_customers'],
+			'total_orders'    => $summary['total_orders'],
+			'total_spent'     => $summary['total_spent'],
+			'money_state'     => $summary['money_state'],
+			'money_currency'  => $summary['money_currency'],
 		);
 	}
 
-	public static function reset_data(): void {
+	public static function reset_data( ?string $expected_epoch = null ): bool {
+		return YoOhw_COS_Reset_Guard::reset( static function(): void { self::clear_reset_tables(); }, $expected_epoch );
+	}
+
+	private static function clear_reset_tables(): void {
 		global $wpdb;
 
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::customers_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::events_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::notes_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::tasks_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::customer_tags_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::customer_segments_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::order_facts_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::notification_log_table() ) );
-		$wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', YoOhw_COS_DB::migration_issues_table() ) );
+		$tables = array(
+			YoOhw_COS_DB::customers_table(),
+			YoOhw_COS_DB::events_table(),
+			YoOhw_COS_DB::notes_table(),
+			YoOhw_COS_DB::tasks_table(),
+			YoOhw_COS_DB::customer_tags_table(),
+			YoOhw_COS_DB::customer_segments_table(),
+			YoOhw_COS_DB::order_facts_table(),
+			YoOhw_COS_DB::notification_log_table(),
+			YoOhw_COS_DB::migration_issues_table(),
+		);
+		foreach ( $tables as $table ) {
+			if ( false === $wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', $table ) ) || '0' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table ) ) ) {
+				throw new RuntimeException( 'Reset recovery required: customer tables were not fully cleared. Retry Reset.' );
+			}
+		}
 
-		delete_option( 'yoohw_cos_last_sync_page' );
-		delete_option( 'yoohw_cos_last_sync_at' );
-		delete_option( 'yoohw_cos_sync_state' );
-		delete_option( 'yoohw_cos_operation_sync_state_recalculate_intelligence' );
-		delete_option( 'yoohw_cos_operation_sync_state_backfill_first_orders' );
-		delete_option( 'yoohw_cos_operation_sync_state_blacklist_signals' );
-		delete_option( 'yoohw_cos_activity_semantics_recalculation' );
-		delete_option( 'yoohw_cos_customer_data_updated_at' );
-		delete_option( 'yoohw_cos_loyalty_backfill_state' );
-		delete_option( 'yoohw_cos_premium_reassociation_state' );
-		delete_option( 'yoohw_cos_data_migrations' );
-		delete_option( 'yoohw_cos_data_migration_lock' );
-		wp_clear_scheduled_hook( YoOhw_COS_Migration_Runner::HOOK );
-		wp_clear_scheduled_hook( self::ORDER_SYNC_RETRY_HOOK );
-		wp_clear_scheduled_hook( 'yoohw_cos_recalculate_activity_semantics' );
-		wp_clear_scheduled_hook( 'yoohw_cos_backfill_loyalty_history' );
-		wp_clear_scheduled_hook( 'yoohw_cos_reassociate_premium_checkout_events' );
+		$options = array(
+			'yoohw_cos_last_sync_page',
+			'yoohw_cos_last_sync_at',
+			'yoohw_cos_sync_state',
+			'yoohw_cos_operation_sync_state_recalculate_intelligence',
+			'yoohw_cos_operation_sync_state_backfill_first_orders',
+			'yoohw_cos_operation_sync_state_blacklist_signals',
+			'yoohw_cos_activity_semantics_recalculation',
+			'yoohw_cos_intelligence_freshness',
+			'yoohw_cos_customer_data_updated_at',
+			'yoohw_cos_loyalty_backfill_state',
+			'yoohw_cos_premium_reassociation_state',
+			'yoohw_cos_data_migrations',
+			'yoohw_cos_data_migration_lock',
+		);
+		foreach ( $options as $option ) {
+			delete_option( $option );
+			if ( null !== $wpdb->get_var( $wpdb->prepare( 'SELECT option_id FROM %i WHERE option_name = %s', $wpdb->options, $option ) ) || '' !== $wpdb->last_error ) {
+				throw new RuntimeException( 'Reset recovery required: worker state was not cleared.' );
+			}
+		}
+
+		$hooks = array(
+			YoOhw_COS_Migration_Runner::HOOK,
+			self::ORDER_SYNC_RETRY_HOOK,
+			'yoohw_cos_recalculate_activity_semantics',
+			'yoohw_cos_backfill_loyalty_history',
+			'yoohw_cos_reassociate_premium_checkout_events',
+		);
+		foreach ( $hooks as $hook ) {
+			if ( false === wp_clear_scheduled_hook( $hook ) ) {
+				throw new RuntimeException( 'Reset recovery required: scheduled work was not cleared.' );
+			}
+		}
 	}
 
 	public static function recalculate_intelligence( int $limit = 500, int $page = 1 ): array {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return array( 'processed' => 0, 'has_more' => true, 'next_page' => $page );
+		}
+		try {
+			return self::recalculate_intelligence_guarded( $limit, $page );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function recalculate_intelligence_guarded( int $limit = 500, int $page = 1 ): array {
 		global $wpdb;
 
 		$table  = YoOhw_COS_DB::customers_table();
@@ -873,6 +1132,17 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function refresh_risk_score_cache_batch( int $after_customer_id = 0, int $limit = self::RISK_SCORE_REFRESH_BATCH_SIZE ): array {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return array( 'processed' => 0, 'has_more' => true, 'last_customer_id' => $after_customer_id );
+		}
+		try {
+			return self::refresh_risk_score_cache_batch_guarded( $after_customer_id, $limit );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function refresh_risk_score_cache_batch_guarded( int $after_customer_id = 0, int $limit = self::RISK_SCORE_REFRESH_BATCH_SIZE ): array {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
@@ -918,18 +1188,81 @@ final class YoOhw_COS_Customers {
 		);
 	}
 
-	public static function process_risk_score_cache_refresh( int $after_customer_id = 0 ): void {
-		$result = self::refresh_risk_score_cache_batch( $after_customer_id );
+	/** Wake the existing hook without replacing its daily recurrence. */
+	public static function request_intelligence_refresh( bool $daily = false ): void {
+		$args = array( $daily ? 0 : -1 );
+		if ( ! wp_next_scheduled( self::RISK_SCORE_REFRESH_HOOK, $args ) ) {
+			wp_schedule_single_event( time() + MINUTE_IN_SECONDS, self::RISK_SCORE_REFRESH_HOOK, $args );
+		}
+	}
 
-		if ( empty( $result['has_more'] ) ) {
+	/** Legacy cursor arguments are wakeups only; persisted state owns the cursor. */
+	public static function process_risk_score_cache_refresh( int $after_customer_id = 0 ): void {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			self::request_intelligence_refresh( 0 === $after_customer_id );
 			return;
 		}
+		try {
+			self::process_intelligence_freshness_guarded( 0 === $after_customer_id );
+		} catch ( Throwable $exception ) {
+			// Leave the last acknowledged cursor unfinished and retry the bounded batch.
+			self::request_intelligence_refresh( 0 === $after_customer_id );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
 
-		$next_customer_id = absint( $result['last_customer_id'] ?? 0 );
-		$args             = array( $next_customer_id );
+	private static function process_intelligence_freshness_guarded( bool $daily ): void {
+		global $wpdb;
+		$option = 'yoohw_cos_intelligence_freshness';
+		wp_cache_delete( 'notoptions', 'options' );
+		wp_cache_delete( $option, 'options' );
+		$state = get_option( $option, array() );
+		$state = is_array( $state ) ? $state : array();
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
+		if ( empty( $state ) || ( $state['generation'] ?? null ) !== $generation || ( $daily && 'completed' === ( $state['status'] ?? '' ) ) ) {
+			$state = array( 'generation' => $generation, 'cursor' => 0, 'status' => 'pending' );
+		}
+		if ( 'completed' === ( $state['status'] ?? '' ) ) {
+			return;
+		}
+		$state['status'] = 'in_progress';
+		self::save_intelligence_freshness_state( $state );
+		// Settings may have been read before a concurrent request saved new values.
+		wp_cache_delete( 'yoohw_cos_scoring_settings', 'options' );
+		wp_cache_delete( 'alloptions', 'options' );
+		$ids = $wpdb->get_col( $wpdb->prepare(
+			'SELECT id FROM %i WHERE id > %d ORDER BY id ASC LIMIT %d',
+			YoOhw_COS_DB::customers_table(), absint( $state['cursor'] ), self::RISK_SCORE_REFRESH_BATCH_SIZE
+		) );
+		if ( '' !== $wpdb->last_error ) {
+			throw new RuntimeException( 'Intelligence refresh read failed.' );
+		}
+		foreach ( $ids as $id ) {
+			if ( ! self::refresh_derived_intelligence( absint( $id ) ) ) {
+				throw new RuntimeException( 'Intelligence refresh write failed.' );
+			}
+			$state['cursor'] = absint( $id );
+		}
+		$latest = YoOhw_COS_Intelligence::get_scoring_generation();
+		if ( $generation !== $latest ) {
+			$state = array( 'generation' => $latest, 'cursor' => 0, 'status' => 'pending' );
+		} else {
+			$state['status'] = count( $ids ) < self::RISK_SCORE_REFRESH_BATCH_SIZE ? 'completed' : 'in_progress';
+		}
+		self::save_intelligence_freshness_state( $state );
+		if ( 'completed' !== $state['status'] ) {
+			self::request_intelligence_refresh();
+		}
+	}
 
-		if ( $next_customer_id > 0 && ! wp_next_scheduled( self::RISK_SCORE_REFRESH_HOOK, $args ) ) {
-			wp_schedule_single_event( time() + 5, self::RISK_SCORE_REFRESH_HOOK, $args );
+	private static function save_intelligence_freshness_state( array $state ): void {
+		global $wpdb;
+		$option = 'yoohw_cos_intelligence_freshness';
+		update_option( $option, $state, false );
+		$stored = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $option ) );
+		if ( '' !== $wpdb->last_error || $state !== maybe_unserialize( $stored ) ) {
+			throw new RuntimeException( 'Intelligence refresh checkpoint was not persisted.' );
 		}
 	}
 
@@ -937,9 +1270,25 @@ final class YoOhw_COS_Customers {
 		if ( ! wp_next_scheduled( self::RISK_SCORE_REFRESH_HOOK ) ) {
 			wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', self::RISK_SCORE_REFRESH_HOOK );
 		}
+		$state = get_option( 'yoohw_cos_intelligence_freshness', array() );
+		if ( ! is_array( $state ) || 'completed' !== ( $state['status'] ?? '' ) || ( $state['generation'] ?? null ) !== YoOhw_COS_Intelligence::get_scoring_generation() ) {
+			self::request_intelligence_refresh();
+		}
 	}
 
 	public static function process_activity_semantics_recalculation(): void {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			wp_schedule_single_event( time() + MINUTE_IN_SECONDS, 'yoohw_cos_recalculate_activity_semantics' );
+			return;
+		}
+		try {
+			self::process_activity_semantics_recalculation_guarded(  );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function process_activity_semantics_recalculation_guarded(  ): void {
 		$state = get_option( 'yoohw_cos_activity_semantics_recalculation', array() );
 		$state = is_array( $state ) ? $state : array();
 
@@ -1002,13 +1351,15 @@ final class YoOhw_COS_Customers {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT customer_status, COUNT(*) as total
+				"SELECT CASE WHEN intelligence_currency_ready = 1 AND intelligence_generation = %s THEN customer_status ELSE 'unavailable' END AS safe_status, COUNT(*) as total
 				FROM %i
 				WHERE archived_at IS NULL
-				GROUP BY customer_status",
+				GROUP BY safe_status",
+				$generation,
 				$table
 			),
 			ARRAY_A
@@ -1020,11 +1371,12 @@ final class YoOhw_COS_Customers {
 			'at_risk'  => 0,
 			'inactive' => 0,
 			'vip'      => 0,
+			'unavailable' => 0,
 		);
 
 		if ( is_array( $rows ) ) {
 			foreach ( $rows as $row ) {
-				$status = sanitize_key( $row['customer_status'] ?? '' );
+				$status = sanitize_key( $row['safe_status'] ?? '' );
 
 				if ( isset( $counts[ $status ] ) ) {
 					$counts[ $status ] = absint( $row['total'] ?? 0 );
@@ -1039,14 +1391,16 @@ final class YoOhw_COS_Customers {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT vip_status, COUNT(*) as total
 				FROM %i
-				WHERE archived_at IS NULL
+				WHERE archived_at IS NULL AND ( intelligence_currency_ready = 1 AND intelligence_generation = %s )
 				GROUP BY vip_status",
-				$table
+				$table,
+				$generation
 			),
 			ARRAY_A
 		);
@@ -1075,6 +1429,7 @@ final class YoOhw_COS_Customers {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
 
 		$counts = array(
 			'none'   => 0,
@@ -1091,8 +1446,9 @@ final class YoOhw_COS_Customers {
 				SUM(CASE WHEN risk_score >= 40 AND risk_score < 70 THEN 1 ELSE 0 END) AS medium_count,
 				SUM(CASE WHEN risk_score >= 70 THEN 1 ELSE 0 END) AS high_count
 				FROM %i
-				WHERE archived_at IS NULL",
-				$table
+				WHERE archived_at IS NULL AND ( intelligence_currency_ready = 1 AND intelligence_generation = %s )",
+				$table,
+				$generation
 			),
 			ARRAY_A
 		);
@@ -1305,6 +1661,17 @@ final class YoOhw_COS_Customers {
 	}
 
 	public static function backfill_first_order_data( int $limit = 500, int $page = 1 ): array {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return array( 'processed' => 0, 'has_more' => true, 'next_page' => $page );
+		}
+		try {
+			return self::backfill_first_order_data_guarded( $limit, $page );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private static function backfill_first_order_data_guarded( int $limit = 500, int $page = 1 ): array {
 		global $wpdb;
 
 		$table  = YoOhw_COS_DB::customers_table();
@@ -1367,14 +1734,16 @@ final class YoOhw_COS_Customers {
 		global $wpdb;
 
 		$table = YoOhw_COS_DB::customers_table();
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT lifecycle_stage, COUNT(*) as total
 				FROM %i
-				WHERE archived_at IS NULL
+				WHERE archived_at IS NULL AND ( intelligence_currency_ready = 1 AND intelligence_generation = %s )
 				GROUP BY lifecycle_stage",
-				$table
+				$table,
+				$generation
 			),
 			ARRAY_A
 		);

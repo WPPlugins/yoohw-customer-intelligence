@@ -24,6 +24,10 @@ final class YoOhw_COS_Customer_Exporter {
 			wp_die( esc_html__( 'Customer export request could not be verified.', 'yoohw-customer-intelligence' ) );
 		}
 
+		if ( YoOhw_COS_Saved_Views::request_is_stale( $_REQUEST ) ) {
+			wp_die( esc_html__( 'Saved view filters are unavailable; export was blocked.', 'yoohw-customer-intelligence' ) );
+		}
+
 		$source             = wp_unslash( $_REQUEST );
 		$args               = YoOhw_COS_Customer_Query::sanitize_args( is_array( $source ) ? $source : array() );
 		$args['paged']      = 1;
@@ -98,11 +102,17 @@ final class YoOhw_COS_Customer_Exporter {
 				__( 'Lifecycle', 'yoohw-customer-intelligence' ),
 				__( 'Tags', 'yoohw-customer-intelligence' ),
 				__( 'Segments', 'yoohw-customer-intelligence' ),
+				__( 'Currency', 'yoohw-customer-intelligence' ),
+				__( 'Monetary state', 'yoohw-customer-intelligence' ),
 			)
 		);
 
 		foreach ( $customers as $customer ) {
 			$customer_id = absint( $customer['id'] ?? 0 );
+			$money_comparable = YoOhw_COS_Commerce_Metrics_Policy::money_is_comparable( $customer );
+			$money_state = ! YoOhw_COS_Migration_Runner::currency_backfill_is_complete()
+				? 'unknown'
+				: ( $money_comparable ? 'comparable' : ( in_array( $customer['money_state'] ?? '', array( 'mixed', 'none' ), true ) ? $customer['money_state'] : 'unknown' ) );
 
 			self::write_csv_row(
 				$output,
@@ -111,15 +121,18 @@ final class YoOhw_COS_Customer_Exporter {
 					sanitize_email( (string) ( $customer['email'] ?? '' ) ),
 					sanitize_text_field( (string) ( $customer['phone'] ?? '' ) ),
 					absint( $customer['total_orders'] ?? 0 ),
-					self::format_decimal( $customer['total_spent'] ?? 0 ),
-					self::format_decimal( $customer['average_order_value'] ?? 0 ),
+					$money_comparable ? self::format_decimal( $customer['total_spent'] ?? 0 ) : '',
+					$money_comparable ? self::format_decimal( $customer['average_order_value'] ?? 0 ) : '',
 					self::format_decimal( $customer['risk_score'] ?? 0 ),
 					self::format_decimal( $customer['trust_score'] ?? 0 ),
 					self::get_vip_label( (string) ( $customer['vip_status'] ?? 'none' ) ),
 					self::get_lifecycle_label( (string) ( $customer['lifecycle_stage'] ?? 'new' ) ),
 					implode( '; ', $tags[ $customer_id ] ?? array() ),
 					implode( '; ', $segments[ $customer_id ] ?? array() ),
-				)
+					$money_comparable ? $customer['money_currency'] : '',
+					$money_state,
+				),
+				true
 			);
 		}
 
@@ -127,8 +140,28 @@ final class YoOhw_COS_Customer_Exporter {
 		exit;
 	}
 
-	private static function write_csv_row( $output, array $row ): void {
-		fputcsv( $output, $row, ',', '"', '\\' );
+	private static function write_csv_row( $output, array $row, bool $customer_row = false ): void {
+		foreach ( $row as $column => $value ) {
+			// Only these five internally formatted customer metrics are numeric sources.
+			// Their headings and every other cell still pass through text protection.
+			if ( $customer_row && $column >= 3 && $column <= 7 ) {
+				continue;
+			}
+			$row[ $column ] = self::protect_text_cell( (string) $value, $customer_row && 2 === $column );
+		}
+		// A TAB forces enclosure; empty escape uses standard quote doubling, including after backslashes.
+		fputcsv( $output, $row, ',', '"', '' );
+	}
+
+	private static function protect_text_cell( string $text, bool $phone ): string {
+		if ( '' === $text ) {
+			return $text;
+		}
+
+		// Inspect final normalized/joined text without stripping its original prefix.
+		// Unicode separators and control/format characters can precede a formula marker.
+		$dangerous = preg_match( '/\A[\p{Z}\p{C}\s]*[=+\-@＝＋－＠]|\A[\p{C}]/u', $text );
+		return $phone || false === $dangerous || 1 === $dangerous ? "\t" . $text : $text;
 	}
 
 	private static function get_relationship_names( array $customer_ids, string $relationship ): array {

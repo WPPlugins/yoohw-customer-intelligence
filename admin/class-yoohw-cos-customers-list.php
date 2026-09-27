@@ -13,6 +13,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 
 	private $relationships_primed = false;
 
+	public $selection_epoch = 'invalid';
+
 	public function __construct() {
 		parent::__construct(
 			array(
@@ -29,7 +31,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			'customer'           => __( 'Customer', 'yoohw-customer-intelligence' ),
 			'contact'            => __( 'Contact', 'yoohw-customer-intelligence' ),
 			'labels'             => __( 'Labels', 'yoohw-customer-intelligence' ),
-			'commerce'           => __( 'Commerce', 'yoohw-customer-intelligence' ),
+			'commerce'           => __( 'RFM', 'yoohw-customer-intelligence' ),
 			'health'             => __( 'Health', 'yoohw-customer-intelligence' ),
 			'last_activity_date' => __( 'Last active', 'yoohw-customer-intelligence' ),
 		);
@@ -84,8 +86,27 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 	}
 
 	public function prepare_items(): void {
+		if ( ! YoOhw_COS_Reset_Guard::enter() ) {
+			return;
+		}
+		try {
+			$this->selection_epoch = YoOhw_COS_Reset_Guard::epoch();
+			$this->prepare_items_guarded(  );
+		} finally {
+			YoOhw_COS_Reset_Guard::leave();
+		}
+	}
+
+	private function prepare_items_guarded(): void {
 		$per_page   = 20;
 		$query_args = YoOhw_COS_Customer_Query::sanitize_args( wp_unslash( $_REQUEST ) );
+
+		if ( YoOhw_COS_Saved_Views::request_is_stale( $_REQUEST ) ) {
+			$this->items = array();
+			$this->_column_headers = array( $this->get_columns(), array(), $this->get_sortable_columns() );
+			$this->set_pagination_args( array( 'total_items' => 0, 'per_page' => $per_page ) );
+			return;
+		}
 
 		$query_args['per_page'] = $per_page;
 		$query_args['paged']    = $this->get_pagenum();
@@ -183,6 +204,10 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 	}
 
 	public function no_items(): void {
+		if ( YoOhw_COS_Saved_Views::request_is_stale( $_REQUEST ) ) {
+			echo esc_html__( 'Saved view filters are unavailable. Correct them and update the view.', 'yoohw-customer-intelligence' );
+			return;
+		}
 		$customer_view = isset( $_REQUEST['customer_view'] ) ? sanitize_key( wp_unslash( $_REQUEST['customer_view'] ) ) : '';
 
 		if ( 'archived' === $customer_view ) {
@@ -193,7 +218,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			return;
 		}
 
-		$filter_keys = array( 's', 'customer_status', 'customer_tag', 'customer_segment', 'vip_status', 'risk_level', 'lifecycle_stage', 'customer_cohort', 'customer_attention' );
+		$filter_keys = array( 's', 'customer_status', 'customer_tag', 'customer_segment', 'vip_status', 'risk_level', 'lifecycle_stage', 'customer_cohort', 'customer_attention', 'rfm_recency_max_days', 'rfm_frequency_min', 'rfm_monetary_min' );
 
 		if ( self::is_loyalty_integration_active() ) {
 			$filter_keys[] = 'loyalty_level';
@@ -221,7 +246,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 	}
 
 	protected function get_views(): array {
-		$status_counts = YoOhw_COS_Customers::get_status_counts();
+		$filters       = YoOhw_COS_Saved_Views::definition( wp_unslash( $_GET ) );
+		$stale         = YoOhw_COS_Saved_Views::request_is_stale( $_GET );
 		$current_view  = isset( $_GET['customer_view'] ) ? sanitize_key( wp_unslash( $_GET['customer_view'] ) ) : '';
 		$current       = 'archived' === $current_view
 			? 'archived'
@@ -239,17 +265,12 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 		$views = array();
 
 		foreach ( $labels as $status => $label ) {
-			$args = array(
-				'page' => 'yoohw-customer-intelligence',
-			);
-
-			if ( '' !== $status ) {
-				$args['customer_status'] = $status;
+			$args = array_merge( $filters, array( 'page' => 'yoohw-customer-intelligence', 'customer_status' => $status, 'customer_view' => '' ) );
+			if ( isset( $_GET['saved_view_id'] ) ) {
+				$args['saved_view_id'] = YoOhw_COS_Saved_Views::active_id( $_GET );
+				$args['saved_view_context'] = '1';
 			}
-
-			$count = '' === $status
-				? array_sum( $status_counts )
-				: ( $status_counts[ $status ] ?? 0 );
+			$count = $stale ? 0 : YoOhw_COS_Customer_Query::query( array_merge( $filters, array( 'customer_status' => $status, 'customer_view' => '', 'per_page' => 1 ) ) )['total_items'];
 
 			$class = $current === $status ? ' class="current" aria-current="page"' : '';
 			$key   = '' === $status ? 'all' : $status;
@@ -263,14 +284,18 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			);
 		}
 
-		$archived_count = YoOhw_COS_Customers::get_archived_count();
+		$archived_count = $stale ? 0 : YoOhw_COS_Customer_Query::query( array_merge( $filters, array( 'customer_view' => 'archived', 'customer_status' => '', 'per_page' => 1 ) ) )['total_items'];
 		$archived_url   = add_query_arg(
-			array(
+			array_merge( $filters, array(
 				'page'          => 'yoohw-customer-intelligence',
 				'customer_view' => 'archived',
-			),
+				'customer_status' => '',
+			) ),
 			admin_url( 'admin.php' )
 		);
+		if ( isset( $_GET['saved_view_id'] ) ) {
+			$archived_url = add_query_arg( array( 'saved_view_id' => YoOhw_COS_Saved_Views::active_id( $_GET ), 'saved_view_context' => '1' ), $archived_url );
+		}
 		$archived_class = 'archived' === $current ? ' class="current" aria-current="page"' : '';
 
 		$views['archived'] = sprintf(
@@ -282,6 +307,57 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 		);
 
 		return $views;
+	}
+
+	public function render_attention_quick_views(): void {
+		$views = array(
+			array( 'customer_cohort', 'first_time', __( 'First-time customers', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_cohort', 'repeat', __( 'Repeat customers', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_attention', 'high_value_retention', __( 'High-value at risk', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_attention', 'missing_contact', __( 'Missing contact information', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_attention', 'open_follow_up', __( 'Open follow-up', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_attention', 'overdue_follow_up', __( 'Overdue follow-up', 'yoohw-customer-intelligence' ) ),
+			array( 'customer_attention', 'high_value_needs_follow_up', __( 'High-value needs follow-up', 'yoohw-customer-intelligence' ) ),
+		);
+		$filters = YoOhw_COS_Saved_Views::definition( wp_unslash( $_GET ) );
+		$filters = array_filter( $filters, static function ( $value ) { return '' !== (string) $value; } );
+		unset( $filters['paged'] );
+		if ( isset( $_GET['saved_view_id'] ) ) {
+			$filters['saved_view_id'] = YoOhw_COS_Saved_Views::active_id( $_GET );
+			$filters['saved_view_context'] = '1';
+		}
+
+		echo '<div class="yoohw-cos-attention-views"><strong>' . esc_html__( 'Quick views:', 'yoohw-customer-intelligence' ) . '</strong><div class="yoohw-cos-attention-views__links">';
+		foreach ( $views as $index => $view ) {
+			list( $key, $value, $label ) = $view;
+			$args = array_merge( $filters, array( 'page' => 'yoohw-customer-intelligence', $key => $value ) );
+			$current = isset( $filters[ $key ] ) && $filters[ $key ] === $value;
+			echo '<a href="' . esc_url( add_query_arg( $args, admin_url( 'admin.php' ) ) ) . '"' . ( $current ? ' class="current" aria-current="page"' : '' ) . '>' . esc_html( $label ) . '</a>';
+		}
+		echo '</div></div>';
+	}
+
+	protected function display_tablenav( $which ) {
+		if ( 'top' !== $which ) {
+			parent::display_tablenav( $which );
+			return;
+		}
+
+		wp_nonce_field( 'bulk-' . $this->_args['plural'] );
+		echo '<section class="yoohw-cos-filters" aria-labelledby="yoohw-cos-filters-title">';
+		echo '<div class="yoohw-cos-filters__heading"><div><h2 id="yoohw-cos-filters-title">' . esc_html__( 'Filters', 'yoohw-customer-intelligence' ) . '</h2>';
+		echo '<p>' . esc_html__( 'Refine your customer list using the filters below.', 'yoohw-customer-intelligence' ) . '</p></div>';
+		echo '<button type="button" class="button-link" data-yoohw-cos-filters-toggle data-show-label="' . esc_attr__( 'Show filters', 'yoohw-customer-intelligence' ) . '" data-hide-label="' . esc_attr__( 'Hide filters', 'yoohw-customer-intelligence' ) . '" aria-controls="yoohw-cos-filters-body" aria-expanded="true" hidden>' . esc_html__( 'Hide filters', 'yoohw-customer-intelligence' ) . '</button></div>';
+		echo '<div id="yoohw-cos-filters-body" class="yoohw-cos-filters__body">';
+		echo '<div class="yoohw-cos-filters__row yoohw-cos-filters__row--bulk">';
+		echo '<div class="alignleft actions bulkactions' . ( $this->has_items() ? '' : ' hidden' ) . '">';
+		$this->bulk_actions( 'top' );
+		echo '</div>';
+		$this->extra_tablenav( 'top' );
+		echo '</div></section>';
+		echo '<div class="tablenav top yoohw-cos-customers-pagination">';
+		$this->pagination( 'top' );
+		echo '</div>';
 	}
 
 	private function format_date( ?string $date ): string {
@@ -335,21 +411,12 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 	}
 
 	private function format_commerce( array $item ): string {
-		$orders = absint( $item['total_orders'] ?? 0 );
-		$spent  = function_exists( 'wc_price' )
-			? wc_price( (float) ( $item['total_spent'] ?? 0 ) )
-			: number_format_i18n( (float) ( $item['total_spent'] ?? 0 ), 2 );
-		$orders_label = sprintf(
-			/* translators: %s: number of customer orders. */
-			_n( '%s order', '%s orders', $orders, 'yoohw-customer-intelligence' ),
-			number_format_i18n( $orders )
-		);
+		$rfm = YoOhw_COS_RFM::summary( $item );
 
 		$output  = '<div class="yoohw-cos-customer-list-stack">';
-		$output .= '<strong>';
-		$output .= esc_html( $orders_label );
-		$output .= '</strong>';
-		$output .= '<span class="yoohw-cos-muted">' . wp_kses_post( $spent ) . '</span>';
+		$output .= '<strong title="' . esc_attr__( 'R: days since last recognized order', 'yoohw-customer-intelligence' ) . '">R: ' . esc_html( $rfm['r'] ) . '</strong>';
+		$output .= '<span title="' . esc_attr__( 'F: lifetime recognized orders', 'yoohw-customer-intelligence' ) . '">F: ' . esc_html( $rfm['f'] ) . '</span>';
+		$output .= '<span class="yoohw-cos-muted" title="' . esc_attr__( 'M: lifetime net revenue in its recorded currency', 'yoohw-customer-intelligence' ) . '">M: ' . wp_kses_post( $rfm['m'] ) . '</span>';
 		$output .= '</div>';
 
 		return $output;
@@ -389,7 +456,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			? get_current_user_id()
 			: 0;
 
-		echo '<div class="alignleft actions yoohw-cos-bulk-targets" data-yoohw-cos-bulk-targets hidden>';
+		echo '<div class="actions yoohw-cos-bulk-targets" data-yoohw-cos-bulk-targets hidden>';
 
 		echo '<span class="yoohw-cos-bulk-target" data-yoohw-cos-bulk-target="tag" hidden>';
 		echo '<label class="screen-reader-text" for="yoohw-cos-bulk-tag-id">';
@@ -454,7 +521,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 
 		echo '</div>';
 
-		echo '<div class="alignleft actions">';
+		echo '</div><div class="yoohw-cos-filters__row yoohw-cos-filters__row--classification">';
 
 		if ( ! empty( $tags ) ) {
 			$current_tag = isset( $_GET['customer_tag'] ) ? absint( wp_unslash( $_GET['customer_tag'] ) ) : 0;
@@ -478,6 +545,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 		if ( ! empty( $segments ) ) {
 			$current_segment = isset( $_GET['customer_segment'] ) ? absint( wp_unslash( $_GET['customer_segment'] ) ) : 0;
 
+			echo '<label class="screen-reader-text" for="yoohw-cos-customer-segment-filter">' . esc_html__( 'Filter by segment', 'yoohw-customer-intelligence' ) . '</label>';
 			echo '<select name="customer_segment" id="yoohw-cos-customer-segment-filter">';
 			echo '<option value="0">' . esc_html__( 'All segments', 'yoohw-customer-intelligence' ) . '</option>';
 
@@ -500,7 +568,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			YoOhw_COS_Intelligence::get_value_tier_labels()
 		);
 
-		echo '<select name="vip_status">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-value-tier-filter">' . esc_html__( 'Filter by value tier', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<select name="vip_status" id="yoohw-cos-value-tier-filter">';
 		foreach ( $vip_statuses as $vip_key => $vip_label ) {
 			echo '<option value="' . esc_attr( $vip_key ) . '" ' . selected( $current_vip, $vip_key, false ) . '>';
 			echo esc_html( $vip_label );
@@ -518,7 +587,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			'high'   => __( 'High risk', 'yoohw-customer-intelligence' ),
 		);
 
-		echo '<select name="risk_level">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-risk-filter">' . esc_html__( 'Filter by risk level', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<select name="risk_level" id="yoohw-cos-risk-filter">';
 		foreach ( $risk_levels as $risk_key => $risk_label ) {
 			echo '<option value="' . esc_attr( $risk_key ) . '" ' . selected( $current_risk, $risk_key, false ) . '>';
 			echo esc_html( $risk_label );
@@ -530,7 +600,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			$current_loyalty_level = isset( $_GET['loyalty_level'] ) ? sanitize_key( wp_unslash( $_GET['loyalty_level'] ) ) : '';
 			$loyalty_levels        = $this->get_loyalty_level_filter_options( $current_loyalty_level );
 
-			echo '<select name="loyalty_level">';
+			echo '<label class="screen-reader-text" for="yoohw-cos-loyalty-filter">' . esc_html__( 'Filter by loyalty level', 'yoohw-customer-intelligence' ) . '</label>';
+			echo '<select name="loyalty_level" id="yoohw-cos-loyalty-filter">';
 			foreach ( $loyalty_levels as $level_key => $level_label ) {
 				echo '<option value="' . esc_attr( $level_key ) . '" ' . selected( $current_loyalty_level, $level_key, false ) . '>';
 				echo esc_html( $level_label );
@@ -539,6 +610,7 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			echo '</select>';
 		}
 
+		echo '</div><div class="yoohw-cos-filters__row yoohw-cos-filters__row--behavior">';
 		$current_lifecycle = isset( $_GET['lifecycle_stage'] ) ? sanitize_key( wp_unslash( $_GET['lifecycle_stage'] ) ) : '';
 
 		$lifecycle_options = array(
@@ -550,7 +622,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			'dormant' => __( 'Dormant', 'yoohw-customer-intelligence' ),
 		);
 
-		echo '<select name="lifecycle_stage">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-lifecycle-filter">' . esc_html__( 'Filter by lifecycle stage', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<select name="lifecycle_stage" id="yoohw-cos-lifecycle-filter">';
 		foreach ( $lifecycle_options as $stage_key => $stage_label ) {
 			echo '<option value="' . esc_attr( $stage_key ) . '" ' . selected( $current_lifecycle, $stage_key, false ) . '>';
 			echo esc_html( $stage_label );
@@ -565,7 +638,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			'repeat'     => __( 'Repeat customers', 'yoohw-customer-intelligence' ),
 		);
 
-		echo '<select name="customer_cohort">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-cohort-filter">' . esc_html__( 'Filter by purchase cohort', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<select name="customer_cohort" id="yoohw-cos-cohort-filter">';
 		foreach ( $cohort_options as $cohort_key => $cohort_label ) {
 			echo '<option value="' . esc_attr( $cohort_key ) . '" ' . selected( $current_cohort, $cohort_key, false ) . '>';
 			echo esc_html( $cohort_label );
@@ -578,9 +652,13 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 			''                     => __( 'All attention states', 'yoohw-customer-intelligence' ),
 			'high_value_retention' => __( 'High-value retention risk', 'yoohw-customer-intelligence' ),
 			'missing_contact'      => __( 'Missing contact details', 'yoohw-customer-intelligence' ),
+			'open_follow_up'      => __( 'Open follow-up', 'yoohw-customer-intelligence' ),
+			'overdue_follow_up'   => __( 'Overdue follow-up', 'yoohw-customer-intelligence' ),
+			'high_value_needs_follow_up' => __( 'High-value needs follow-up', 'yoohw-customer-intelligence' ),
 		);
 
-		echo '<select name="customer_attention">';
+		echo '<label class="screen-reader-text" for="yoohw-cos-attention-filter">' . esc_html__( 'Filter by attention state', 'yoohw-customer-intelligence' ) . '</label>';
+		echo '<select name="customer_attention" id="yoohw-cos-attention-filter">';
 		foreach ( $attention_options as $attention_key => $attention_label ) {
 			echo '<option value="' . esc_attr( $attention_key ) . '" ' . selected( $current_attention, $attention_key, false ) . '>';
 			echo esc_html( $attention_label );
@@ -588,9 +666,25 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 		}
 		echo '</select>';
 
+		$rfm_fields = array(
+			'rfm_recency_max_days' => array( __( 'R: max days since order', 'yoohw-customer-intelligence' ), '3650', '1' ),
+			'rfm_frequency_min'    => array( __( 'F: minimum orders', 'yoohw-customer-intelligence' ), '100000', '1' ),
+			'rfm_monetary_min'     => array( __( 'M: minimum net revenue in store currency', 'yoohw-customer-intelligence' ), '99999999999999.999999', '0.000001' ),
+		);
+		foreach ( $rfm_fields as $key => $field ) {
+			$value = YoOhw_COS_Customer_Query::sanitize_args( wp_unslash( $_REQUEST ) )[ $key ];
+			echo '<label class="screen-reader-text" for="yoohw-cos-' . esc_attr( $key ) . '">' . esc_html( $field[0] ) . '</label>';
+			if ( 'rfm_monetary_min' === $key ) {
+				echo '<input type="text" inputmode="decimal" maxlength="21" id="yoohw-cos-' . esc_attr( $key ) . '" name="' . esc_attr( $key ) . '" placeholder="' . esc_attr( $field[0] ) . '" value="' . esc_attr( 'invalid' === $value ? '' : $value ) . '" />';
+			} else {
+				echo '<input type="number" id="yoohw-cos-' . esc_attr( $key ) . '" name="' . esc_attr( $key ) . '" min="0" max="' . esc_attr( $field[1] ) . '" step="' . esc_attr( $field[2] ) . '" placeholder="' . esc_attr( $field[0] ) . '" value="' . esc_attr( 'invalid' === $value ? '' : $value ) . '" />';
+			}
+		}
+
+		echo '</div><div class="yoohw-cos-filters__footer">';
 		submit_button(
 			__( 'Filter', 'yoohw-customer-intelligence' ),
-			'secondary',
+			'primary',
 			'filter_action',
 			false
 		);
@@ -598,6 +692,8 @@ final class YoOhw_COS_Customers_List extends WP_List_Table {
 		echo ' <button type="submit" class="button" name="yoohw_cos_export_customers" value="1">';
 		echo esc_html__( 'Export CSV', 'yoohw-customer-intelligence' );
 		echo '</button>';
+		echo '<a class="yoohw-cos-filters__clear" href="' . esc_url( admin_url( 'admin.php?page=yoohw-customer-intelligence' ) ) . '">' . esc_html__( 'Clear all filters', 'yoohw-customer-intelligence' ) . '</a>';
+		echo '<p class="description">' . esc_html__( 'Spreadsheet CSV adds a protective TAB to formula-like text and phone values. This preserves phone formatting but changes exported bytes for programmatic imports. Safety varies by spreadsheet and import settings; editing or resaving may remove protection.', 'yoohw-customer-intelligence' ) . '</p>';
 
 		echo '</div>';
 	}

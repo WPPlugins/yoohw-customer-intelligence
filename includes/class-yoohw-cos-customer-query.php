@@ -12,7 +12,7 @@ final class YoOhw_COS_Customer_Query {
 			$order = 'DESC';
 		}
 
-		return array(
+		$canonical = array(
 			's'                  => sanitize_text_field( self::get_scalar( $source, 's' ) ),
 			'customer_tag'       => absint( self::get_scalar( $source, 'customer_tag' ) ),
 			'customer_segment'   => absint( self::get_scalar( $source, 'customer_segment' ) ),
@@ -21,6 +21,9 @@ final class YoOhw_COS_Customer_Query {
 			'risk_level'         => self::sanitize_risk_level( self::get_scalar( $source, 'risk_level' ) ),
 			'customer_cohort'    => self::sanitize_customer_cohort( self::get_scalar( $source, 'customer_cohort' ) ),
 			'customer_attention' => self::sanitize_customer_attention( self::get_scalar( $source, 'customer_attention' ) ),
+			'rfm_recency_max_days' => self::sanitize_rfm_integer( array_key_exists( 'rfm_recency_max_days', $source ) ? $source['rfm_recency_max_days'] : '', 3650 ),
+			'rfm_frequency_min' => self::sanitize_rfm_integer( array_key_exists( 'rfm_frequency_min', $source ) ? $source['rfm_frequency_min'] : '', 100000 ),
+			'rfm_monetary_min' => self::sanitize_rfm_money( array_key_exists( 'rfm_monetary_min', $source ) ? $source['rfm_monetary_min'] : '' ),
 			'loyalty_level'      => $loyalty_active ? self::sanitize_loyalty_level( self::get_scalar( $source, 'loyalty_level' ) ) : '',
 			'loyalty_score'      => $loyalty_active ? self::sanitize_loyalty_score_range( self::get_scalar( $source, 'loyalty_score' ) ) : '',
 			'lifecycle_stage'    => self::sanitize_lifecycle_stage( self::get_scalar( $source, 'lifecycle_stage' ) ),
@@ -31,12 +34,20 @@ final class YoOhw_COS_Customer_Query {
 			'per_page'           => self::sanitize_per_page( self::get_scalar( $source, 'per_page', 20 ) ),
 			'offset'             => isset( $source['offset'] ) ? max( 0, absint( self::get_scalar( $source, 'offset' ) ) ) : null,
 		);
+		if ( array_key_exists( 'extensions', $source ) ) {
+			$canonical['extensions'] = YoOhw_COS_Extensions::sanitize_query( $source['extensions'] );
+		}
+		return $canonical;
 	}
 
 	public static function query( array $args ): array {
 		global $wpdb;
 
 		$args = self::sanitize_args( $args );
+		if ( ! YoOhw_COS_Migration_Runner::currency_backfill_is_complete()
+			&& in_array( $args['orderby'], array( 'total_spent', 'average_order_value', 'risk_score', 'trust_score' ), true ) ) {
+			$args['orderby'] = 'last_activity_date';
+		}
 
 		$table      = YoOhw_COS_DB::customers_table();
 		$where_data = self::build_where_clause( $args );
@@ -46,10 +57,10 @@ final class YoOhw_COS_Customer_Query {
 			? ( $args['paged'] - 1 ) * $args['per_page']
 			: $args['offset'];
 
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Filter SQL fragments are hardcoded; sort direction is whitelisted and all dynamic values are prepared.
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Core SQL fragments are fixed; extension fields/operators and sort direction are whitelisted, and values are prepared.
 		$total_items = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(*) FROM %i {$where}",
+				"SELECT COUNT(*) FROM %i c {$where}",
 				...array_merge( array( $table ), $params )
 			)
 		);
@@ -57,7 +68,7 @@ final class YoOhw_COS_Customer_Query {
 		$items = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT *
-				FROM %i
+				FROM %i c
 				{$where}
 				ORDER BY %i {$args['order']}, id DESC
 				LIMIT %d OFFSET %d",
@@ -67,8 +78,9 @@ final class YoOhw_COS_Customer_Query {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber, PluginCheck.Security.DirectDB.UnescapedDBParameter
 
+		$generation = YoOhw_COS_Intelligence::get_scoring_generation();
 		return array(
-			'items'       => is_array( $items ) ? $items : array(),
+			'items'       => is_array( $items ) ? array_map( static fn( array $item ): array => YoOhw_COS_Intelligence::safe_customer_decisions( $item, $generation ), $items ) : array(),
 			'total_items' => $total_items,
 			'args'        => $args,
 		);
@@ -81,8 +93,43 @@ final class YoOhw_COS_Customer_Query {
 		$customer_segments_table = YoOhw_COS_DB::customer_segments_table();
 		$where                   = 'WHERE 1=1';
 		$params                  = array();
+		foreach ( array( 'rfm_recency_max_days', 'rfm_frequency_min', 'rfm_monetary_min' ) as $rfm_key ) {
+			if ( 'invalid' === $args[ $rfm_key ] ) {
+				return array( 'where' => 'WHERE 1=0', 'params' => array() );
+			}
+		}
+		if ( isset( $args['extensions'] ) ) {
+			$predicates = YoOhw_COS_Extensions::predicates( $args['extensions'] );
+			if ( null === $predicates ) {
+				return array( 'where' => 'WHERE 1=0', 'params' => array() );
+			}
+			foreach ( $predicates as $predicate ) {
+				$field = $predicate['field'];
+				if ( in_array( $field, array( 'customer_status', 'lifecycle_stage', 'vip_status', 'risk_score', 'trust_score' ), true ) ) {
+					$where .= ' AND intelligence_currency_ready = 1 AND intelligence_generation = %s';
+					$params[] = YoOhw_COS_Intelligence::get_scoring_generation();
+				}
+				if ( in_array( $field, array( 'total_spent', 'average_order_value' ), true ) ) {
+					$currency = YoOhw_COS_Commerce_Metrics_Policy::current_store_currency();
+					if ( ! YoOhw_COS_Migration_Runner::currency_backfill_is_complete() || ! preg_match( '/^[A-Z]{3}$/', $currency ) ) {
+						return array( 'where' => 'WHERE 1=0', 'params' => array() );
+					}
+					$where .= ' AND money_state = %s AND money_currency = %s AND commerce_metrics_version >= %d';
+					array_push( $params, 'comparable', $currency, YoOhw_COS_Commerce_Metrics_Policy::VERSION );
+				}
+				$where .= ' AND c.' . $field . ' ' . $predicate['operator'] . ' %s';
+				$params[] = (string) $predicate['value'];
+			}
+		}
 		$search                  = (string) $args['s'];
 		$normalized_search_id    = self::normalize_search_id( $search );
+		$classification_filter = '' !== $args['customer_status'] || '' !== $args['vip_status']
+			|| '' !== $args['risk_level'] || '' !== $args['lifecycle_stage']
+			|| in_array( $args['customer_attention'], array( 'high_value_retention', 'high_value_needs_follow_up' ), true );
+		if ( $classification_filter ) {
+			$where .= ' AND intelligence_currency_ready = 1 AND intelligence_generation = %s';
+			$params[] = YoOhw_COS_Intelligence::get_scoring_generation();
+		}
 
 		if ( 'archived' === $args['customer_view'] ) {
 			$where .= ' AND archived_at IS NOT NULL';
@@ -220,13 +267,50 @@ final class YoOhw_COS_Customer_Query {
 			$where .= ' AND total_orders <= 1';
 		}
 
-		if ( 'high_value_retention' === $args['customer_attention'] ) {
+		if ( '' !== $args['rfm_recency_max_days'] ) {
+			$today = new DateTimeImmutable( current_time( 'Y-m-d' ), wp_timezone() );
+			$first_day = $today->modify( '-' . $args['rfm_recency_max_days'] . ' days' )->format( 'Y-m-d 00:00:00' );
+			$where .= ' AND total_orders > 0 AND last_order_date >= %s';
+			$params[] = $first_day;
+		}
+		if ( '' !== $args['rfm_frequency_min'] ) {
+			$where .= ' AND total_orders >= %d';
+			$params[] = (int) $args['rfm_frequency_min'];
+		}
+		if ( '' !== $args['rfm_monetary_min'] ) {
+			$currency = YoOhw_COS_Commerce_Metrics_Policy::current_store_currency();
+			if ( ! YoOhw_COS_Migration_Runner::currency_backfill_is_complete() || ! preg_match( '/^[A-Z]{3}$/', $currency ) ) {
+				return array( 'where' => 'WHERE 1=0', 'params' => array() );
+			}
+			$where .= ' AND money_state = %s AND money_currency = %s AND commerce_metrics_version >= %d AND total_spent >= %s';
+			$params[] = 'comparable';
+			$params[] = $currency;
+			$params[] = YoOhw_COS_Commerce_Metrics_Policy::VERSION;
+			$params[] = $args['rfm_monetary_min'];
+		}
+
+		if ( in_array( $args['customer_attention'], array( 'high_value_retention', 'high_value_needs_follow_up' ), true ) ) {
 			$where   .= ' AND vip_status <> %s AND customer_status IN (%s, %s)';
 			$params[] = 'none';
 			$params[] = 'at_risk';
 			$params[] = 'inactive';
-		} elseif ( 'missing_contact' === $args['customer_attention'] ) {
+		}
+		if ( 'missing_contact' === $args['customer_attention'] ) {
 			$where .= " AND (email IS NULL OR email = '' OR phone IS NULL OR phone = '')";
+		}
+
+		if ( in_array( $args['customer_attention'], array( 'open_follow_up', 'overdue_follow_up', 'high_value_needs_follow_up' ), true ) ) {
+			$has_open_task = 'high_value_needs_follow_up' !== $args['customer_attention'];
+			$where .= $has_open_task ? ' AND EXISTS (' : ' AND NOT EXISTS (';
+			$where .= 'SELECT 1 FROM %i t WHERE t.customer_id = c.id AND t.status = %s';
+			$params[] = YoOhw_COS_DB::tasks_table();
+			$params[] = YoOhw_COS_Tasks::STATUS_OPEN;
+			if ( 'overdue_follow_up' === $args['customer_attention'] ) {
+				$where .= ' AND t.due_date IS NOT NULL AND t.due_date >= %s AND t.due_date < %s';
+				$params[] = '1900-01-01 00:00:00';
+				$params[] = YoOhw_COS_DB::now();
+			}
+			$where .= ')';
 		}
 
 		return array(
@@ -267,6 +351,36 @@ final class YoOhw_COS_Customer_Query {
 		}
 
 		return (string) $source[ $key ];
+	}
+
+	private static function sanitize_rfm_integer( $value, int $maximum ): string {
+		if ( ! is_scalar( $value ) || is_bool( $value ) ) {
+			return 'invalid';
+		}
+		$value = trim( (string) $value );
+		if ( '' === $value ) {
+			return '';
+		}
+		if ( ! preg_match( '/^(0|[1-9][0-9]*)$/D', $value ) || strlen( $value ) > strlen( (string) $maximum ) || (int) $value > $maximum ) {
+			return 'invalid';
+		}
+		return $value;
+	}
+
+	private static function sanitize_rfm_money( $value ): string {
+		if ( ! is_scalar( $value ) || is_bool( $value ) ) {
+			return 'invalid';
+		}
+		$value = trim( (string) $value );
+		if ( '' === $value ) {
+			return '';
+		}
+		// A decimal(20,6) holds at most fourteen integer and six fractional digits.
+		if ( ! preg_match( '/^(0|[1-9][0-9]{0,13})(?:\.([0-9]{1,6}))?$/D', $value ) ) {
+			return 'invalid';
+		}
+		$parts = explode( '.', $value );
+		return $parts[0] . ( isset( $parts[1] ) && '' !== rtrim( $parts[1], '0' ) ? '.' . rtrim( $parts[1], '0' ) : '' );
 	}
 
 	private static function sanitize_orderby( string $orderby ): string {
@@ -334,7 +448,7 @@ final class YoOhw_COS_Customer_Query {
 	private static function sanitize_customer_attention( string $attention ): string {
 		$attention = sanitize_key( $attention );
 
-		return in_array( $attention, array( 'high_value_retention', 'missing_contact' ), true ) ? $attention : '';
+		return in_array( $attention, array( 'high_value_retention', 'missing_contact', 'open_follow_up', 'overdue_follow_up', 'high_value_needs_follow_up' ), true ) ? $attention : '';
 	}
 
 	private static function sanitize_loyalty_score_range( string $range ): string {

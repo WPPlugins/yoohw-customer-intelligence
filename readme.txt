@@ -7,7 +7,7 @@ Requires PHP: 7.4
 Requires Plugins: woocommerce
 WC requires at least: 8.2
 WC tested up to: 11.0
-Stable tag: 1.3.0
+Stable tag: 1.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -54,6 +54,10 @@ Customer Intelligence remains useful without the optional integrations. Integrat
 = Data and privacy =
 
 Customer intelligence data remains in the site's WordPress database unless an administrator exports it or a configured integration moves it. WooCommerce continues to manage orders, and WordPress continues to manage users.
+
+WordPress's Personal Data Export tool includes matching Customer Intelligence profiles, notes, tasks, activity, tag and static-segment memberships, plus personal Saved Customer Views for the requested WordPress user. Matching uses the exact request email or its exact WordPress user link. The exporter is read-only and does not include WooCommerce order contents, external plugin records, or internal delivery and migration state. WooCommerce and other plugins provide their own exporters for data they own.
+
+WordPress's Personal Data Erase tool removes matching Customer Intelligence profiles, notes, tasks and their notification state, activity, memberships, derived order facts and Customer Intelligence-owned order links. It also removes Saved Customer Views only for the exact WordPress user. WooCommerce orders and WordPress accounts are not deleted; those systems have their own privacy and retention responsibilities. Erasure retains keyed, one-way identity suppression receipts so routine synchronization cannot silently recreate the erased Customer Intelligence data. These receipts contain no raw email, phone or name and are retained without automatic expiry while the plugin's retained data remains installed. They are removed only by explicitly opting in to full Customer Intelligence data removal on uninstall. A future identity that does not match a retained receipt is treated independently. A temporary, non-autoloaded snapshot of at most 1,000 Customer Intelligence order-link references and fingerprints survives Reset between eraser pages; it contains no raw email, phone or name and is deleted after link cleanup. If one WordPress user is linked to more than 1,000 Customer Intelligence profiles, or the subject has more than 1,000 order facts to prepare, erasure pauses without deleting data and requires site administrator investigation.
 
 Uninstalling the plugin preserves Customer Intelligence tables and records by default. A site owner may explicitly opt in to removal by setting the non-autoloaded `yoohw_cos_remove_data_on_uninstall` option to `yes` before uninstalling.
 
@@ -119,17 +123,15 @@ Archive removes a CRM profile from the main customer list. It does not delete Wo
 
 == Changelog ==
 
-= 1.3.0 (Aug 28, 2026) =
+= 1.4.0 =
 
-* Improved WooCommerce customer commerce tracking with persisted incremental order facts, consistent paid-order metrics, refund handling, order reassignment, and HPOS-compatible synchronization without repeatedly rescanning full order histories.
-* Hardened customer identity resolution for registered and guest customers, including explicit order-profile links, normalized email and phone matching, conflict detection, and safer profile contact updates.
-* Added bounded, resumable data migrations with retry and unresolved-item accounting so large customer and order datasets can upgrade without long synchronous processing or silently skipped records.
-* Improved customer intelligence consistency so value tier, lifecycle, status, trust, risk, loyalty context, and activity data refresh whenever underlying commerce data changes.
-* Added deterministic event idempotency with backward-compatible adoption of legacy events to prevent duplicate WooCommerce, Loyalty, and Blacklist activity during synchronization and upgrades.
-* Improved CRM email notification reliability with atomic retry leases, bounded task batching, continuation for large assignee workloads, and timezone-safe due-soon, overdue, escalation, and daily-summary processing.
-* Made the Add task form in the WooCommerce order Customer task metabox collapsible, with balanced toggle icon and label alignment and colors that follow each user's WordPress admin color scheme.
-* Added an explicit data-retention contract that preserves Customer Intelligence data on uninstall by default while supporting administrator-controlled removal.
-* Improved optional Loyalty and Blacklist Manager integration boundaries while keeping integration-specific functionality isolated when related plugins or licenses are unavailable.
-* Expanded regression coverage for WooCommerce HPOS and legacy order storage, refunds, identity conflicts, migrations, event deduplication, notification retries, timezone handling, and large task batches.
+Sep 27, 2026.
+
+* Added Saved Customer Views, retention and attention quick views, and explainable RFM facts and filters to help teams find and revisit operational customer groups.
+* Reorganized Customers as an operations workspace and Customer Profile around immediate actions while keeping notes, tasks, email, tags, static segments, exports, and optional integrations available.
+* Aligned recognized-order, refund, and reassignment metrics across customer views. Per-order currency tracking keeps mixed or unknown currencies unavailable for combined monetary figures; no currency conversion is applied. Bounded backfill restores valid single-currency figures after convergence.
+* Added WordPress Personal Data Export and Erase support for Customer Intelligence data, with resumable erasure and retained one-way suppression receipts. WooCommerce orders and WordPress users remain under their own systems' control.
+* Expanded Diagnostics for data freshness, migrations, and currency state; improved large-data performance and added Free extension contracts for future integrations.
+* Hardened migrations, admin screens, HPOS and legacy order-storage coverage, Plugin Check compatibility, and deterministic distribution packaging.
 
 See `changelog.txt` for the complete release history.
