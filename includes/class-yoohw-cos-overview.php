@@ -15,13 +15,14 @@ final class YoOhw_COS_Overview {
 			return self::empty_summary();
 		}
 
-		$row = $wpdb->get_row(
+		$row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 			$wpdb->prepare(
 				"SELECT
 					COUNT(*) AS total_customers,
 					COALESCE(SUM(total_orders), 0) AS total_orders,
 					COALESCE(SUM(total_spent), 0) AS total_spent,
 					SUM(CASE WHEN total_orders > 0 AND (money_state NOT IN ('comparable', 'mixed') OR commerce_metrics_version < 2 OR (money_state = 'comparable' AND (money_currency IS NULL OR money_currency = ''))) THEN 1 ELSE 0 END) AS unknown_customers,
+					SUM(CASE WHEN total_orders > 0 AND commerce_metrics_version < 2 THEN 1 ELSE 0 END) AS stale_customers,
 					SUM(CASE WHEN total_orders > 0 AND money_state = 'mixed' THEN 1 ELSE 0 END) AS mixed_customers,
 					MIN(CASE WHEN total_orders > 0 THEN money_currency END) AS min_currency,
 					MAX(CASE WHEN total_orders > 0 THEN money_currency END) AS max_currency,
@@ -45,7 +46,7 @@ final class YoOhw_COS_Overview {
 		$purchasing_customers = absint( $row['purchasing_customers'] ?? 0 );
 		$total_orders         = absint( $row['total_orders'] ?? 0 );
 		$total_spent          = (float) ( $row['total_spent'] ?? 0 );
-		$money_state = ! YoOhw_COS_Migration_Runner::currency_backfill_is_complete() || absint( $row['unknown_customers'] ?? 0 ) > 0
+		$money_state = absint( $row['unknown_customers'] ?? 0 ) > 0
 			? 'unknown'
 			: ( 0 === $total_orders ? 'none' : ( absint( $row['mixed_customers'] ?? 0 ) > 0 || ( $row['min_currency'] ?? null ) !== ( $row['max_currency'] ?? null ) ? 'mixed' : 'comparable' ) );
 		$money_currency = 'comparable' === $money_state ? $row['min_currency'] : null;
@@ -59,7 +60,7 @@ final class YoOhw_COS_Overview {
 			'total_spent'          => $total_spent,
 			'money_state'          => $money_state,
 			'money_currency'       => $money_currency,
-			'commerce_metrics_version' => YoOhw_COS_Commerce_Metrics_Policy::VERSION,
+			'commerce_metrics_version' => absint( $row['stale_customers'] ?? 0 ) > 0 ? 1 : YoOhw_COS_Commerce_Metrics_Policy::VERSION,
 			'average_order_value'  => $total_orders > 0 ? $total_spent / $total_orders : 0.0,
 			'purchasing_customers' => $purchasing_customers,
 			'repeat_customers'     => absint( $row['repeat_customers'] ?? 0 ),
@@ -86,7 +87,7 @@ final class YoOhw_COS_Overview {
 		$tasks_table     = YoOhw_COS_DB::tasks_table();
 
 		if ( self::table_exists( $customers_table ) ) {
-			$customer_row = $wpdb->get_row(
+			$customer_row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 				$wpdb->prepare(
 					"SELECT
 						SUM(
@@ -124,7 +125,7 @@ final class YoOhw_COS_Overview {
 		if ( self::table_exists( $tasks_table ) ) {
 			$now      = YoOhw_COS_DB::now();
 			$due_soon = date_i18n( 'Y-m-d H:i:s', current_time( 'timestamp' ) + ( 7 * DAY_IN_SECONDS ) );
-			$task_row = $wpdb->get_row(
+			$task_row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 				$wpdb->prepare(
 					"SELECT
 						SUM(
@@ -173,7 +174,7 @@ final class YoOhw_COS_Overview {
 			return array();
 		}
 
-		$customers = $wpdb->get_results(
+		$customers = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 			$wpdb->prepare(
 				"SELECT
 					id,
@@ -243,7 +244,7 @@ final class YoOhw_COS_Overview {
 			return array();
 		}
 
-		$tasks = $wpdb->get_results(
+		$tasks = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 			$wpdb->prepare(
 				"SELECT
 					t.*,
@@ -296,7 +297,7 @@ final class YoOhw_COS_Overview {
 			'total_spent'          => 0.0,
 			'money_state'          => 'none',
 			'money_currency'       => null,
-			'commerce_metrics_version' => YoOhw_COS_Commerce_Metrics_Policy::VERSION,
+			'commerce_metrics_version' => absint( $row['stale_customers'] ?? 0 ) > 0 ? 1 : YoOhw_COS_Commerce_Metrics_Policy::VERSION,
 			'average_order_value'  => 0.0,
 			'purchasing_customers' => 0,
 			'repeat_customers'     => 0,
@@ -312,7 +313,7 @@ final class YoOhw_COS_Overview {
 			return self::$table_exists_cache[ $table ];
 		}
 
-		$exists = $wpdb->get_var(
+		$exists = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom CRM/integration tables have no WordPress object API; operate on current persisted state.
 			$wpdb->prepare(
 				'SHOW TABLES LIKE %s',
 				$table

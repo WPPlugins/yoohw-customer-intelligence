@@ -55,6 +55,29 @@ abstract class YoOhw_COS_Email_CRM_Base extends WC_Email {
 		return '';
 	}
 
+	/** Serialize body copy for text/plain, including encoded markup from translations/settings. */
+	public static function plain_text( string $text ): string {
+		return wp_strip_all_tags( html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+	}
+
+	/** Task actions use HTTP(S); reject line breaks before URL sanitization. */
+	public static function plain_url( string $url ): string {
+		$url = html_entity_decode( $url, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		if ( preg_match( '/[\r\n]|%0[ad]/i', $url ) ) {
+			return '';
+		}
+		return esc_url_raw( $url, array( 'http', 'https' ) );
+	}
+
+	/**
+	 * Emit already serialized text/plain body copy, never headers or transport fields.
+	 * Callers serialize dynamic text/URLs with plain_text()/plain_url() before this sink.
+	 */
+	public static function output_plain_body( string $serialized_body ): void {
+		// HTML escaping would reintroduce entities and corrupt literal URL query separators in text/plain.
+		echo $serialized_body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Audited body-only sink; callers use the plain text/URL serializers.
+	}
+
 	public function get_template_task_summary( array $task ): array {
 		return array(
 			'id'             => absint( $task['id'] ?? 0 ),
